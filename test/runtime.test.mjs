@@ -1,214 +1,279 @@
-// Runtime-version resolution.
-//
-// The contract (docs/API-CONTRACT.md) pins the `runtimeSource` literals:
-//   'env' | 'resolve' | 'asar' | 'config' | 'unknown'
-// and the blueprint requires that a failed probe degrades to `unknown` rather
-// than throwing, because it is on the critical path of overview()/inspect().
-//
-// Every test here is hermetic: environment variables are passed in explicitly
-// and probe paths are injected, so no real DSH install is required.
-//
-// Canonical run: node --test "test/*.test.mjs"
-
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { hostModule, moduleSuite, expectExports } from './_helpers.mjs'
+import path from 'node:path'
 
-const mod = await hostModule('runtime')
-const runtime = moduleSuite(mod, 'lib/host/runtime.js')
+import {
+  makeRequire,
+  profileDirFromContext,
+  profileDirFromEnv,
+  profileNameFromContext,
+  profileNameFromDir,
+  profileNameFromEnv,
+  resolveInstalledVersion,
+  resolvePackageDir,
+  resolveRuntimeVersion,
+  resolveRuntimeVersionAsync,
+  unknownRuntime,
+  versionOf,
+} from '../lib/host/runtime.js'
 
-const CONTRACT_SOURCES = ['env', 'resolve', 'asar', 'config', 'unknown']
-
-/**
- * Build a throwaway "installed packages" tree and return a resolver with the
- * documented injection signature: (name) => absolute path to that package's
- * package.json. Throws for unknown names, like a real resolver would.
- */
-async function fixturePackages(packages) {
-  const dir = await mkdtemp(join(tmpdir(), 'jj-runtime-'))
-  const files = new Map()
-  for (const [name, manifest] of Object.entries(packages)) {
-    const pkgDir = join(dir, 'node_modules', ...name.split('/'))
-    await mkdir(pkgDir, { recursive: true })
-    const file = join(pkgDir, 'package.json')
-    await writeFile(file, JSON.stringify({ name, ...manifest }), 'utf8')
-    files.set(name, file)
-  }
-  return {
-    dir,
-    resolve(name) {
-      const file = files.get(name)
-      if (!file) {
-        const err = new Error(`Cannot find module '${name}/package.json'`)
-        err.code = 'MODULE_NOT_FOUND'
-        throw err
-      }
-      return file
-    },
-    cleanup: () => rm(dir, { recursive: true, force: true }),
-  }
+function tempDir(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'junpengjia-runtime-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
 }
 
-if (mod.ok) {
-  await test('lib/host/runtime.js exports the locked surface', async (t) => {
-    await expectExports(t, mod, 'lib/host/runtime.js', [
-      'resolveRuntimeVersion',
-      'resolveInstalledVersion',
-    ])
-  })
+function writeJson(file, value) {
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify(value), 'utf8')
 }
 
-runtime.it('RUNTIME_SOURCES matches the literals pinned by docs/API-CONTRACT.md', () => {
-  assert.deepEqual([...runtime.ns.RUNTIME_SOURCES].sort(), [...CONTRACT_SOURCES].sort())
+test('versionOf accepts only strict semantic versions', () => {
+  assert.equal(versionOf('1.2.3'), '1.2.3')
+  assert.equal(versionOf(' 0.3.0-rc.2 '), '0.3.0-rc.2')
+  assert.equal(versionOf('v1.2.3'), 'v1.2.3')
+  assert.equal(versionOf('1.2.3+build.5'), '1.2.3+build.5')
+  assert.equal(versionOf({ version: '0.3.0-rc.2' }), '0.3.0-rc.2')
+  assert.equal(versionOf('0.3.0xyz'), '')
+  assert.equal(versionOf('=1.2.3'), '')
+  assert.equal(versionOf('0.3'), '')
+  assert.equal(versionOf(''), '')
+  assert.equal(versionOf(null), '')
+  assert.equal(versionOf({ version: 42 }), '')
+  assert.equal(versionOf({ desktopVersion: '0.4.0' }), '')
 })
 
-runtime.it('an explicit runtimeVersionOverride is reported with source "config"', () => {
-  const resolved = runtime.ns.resolveRuntimeVersion({
-    config: { runtimeVersionOverride: '0.2.1-rc.2' },
-    env: {},
-    requireFrom: () => {
-      throw new Error('must not probe the filesystem when a config override is set')
-    },
-    asarDirs: [],
+test('unknownRuntime is explicit and never throws', () => {
+  const r = unknownRuntime('nothing here')
+  assert.equal(r.version, '')
+  assert.equal(r.source, 'unknown')
+  assert.equal(r.reason, 'nothing here')
+  assert.equal(unknownRuntime().version, '')
+})
+
+test('config override wins and returns source config', () => {
+  const r = resolveRuntimeVersion({ config: { runtimeVersionOverride: '0.3.0-rc.2' }, env: {}, requireFrom: () => { throw new Error('no') }, resourceDirs: [] })
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'config')
+})
+
+test('invalid config override is reported with an empty version and does not fall through', () => {
+  const r = resolveRuntimeVersion({ config: { runtimeVersionOverride: '0.3.0xyz' }, env: { DSH_VERSION: '1.0.0' }, requireFrom: () => { throw new Error('no') }, resourceDirs: [] })
+  assert.equal(r.version, '')
+  assert.equal(r.source, 'config')
+  assert.match(r.reason, /invalid runtimeVersionOverride/)
+})
+
+test('DSH_INSTALL_DIR manifest is probed first after the override', (t) => {
+  const dir = tempDir(t)
+  const dsh = path.join(dir, 'dsh')
+  writeJson(path.join(dsh, 'package.json'), { name: '@deepseek-ai/dsh', version: '0.3.0-rc.2' })
+  const r = resolveRuntimeVersion({ env: { DSH_INSTALL_DIR: dsh, DSH_VERSION: '9.9.9' }, requireFrom: () => { throw new Error('no') }, resourceDirs: [] })
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'env')
+  assert.equal(r.provenance, 'DSH_INSTALL_DIR/package.json')
+})
+
+test('sibling dsh-app-boot manifest is the second DSH_INSTALL_DIR probe', (t) => {
+  const dir = tempDir(t)
+  const dsh = path.join(dir, '@deepseek-ai', 'dsh')
+  mkdirSync(dsh, { recursive: true })
+  writeJson(path.join(dir, '@deepseek-ai', 'dsh-app-boot', 'package.json'), { name: '@deepseek-ai/dsh-app-boot', version: '0.3.1' })
+  const r = resolveRuntimeVersion({ installDir: dsh, env: {}, requireFrom: () => { throw new Error('no') }, resourceDirs: [] })
+  assert.equal(r.version, '0.3.1')
+  assert.equal(r.source, 'env')
+  assert.match(r.provenance, /dsh-app-boot/)
+})
+
+test('profile resolution of app-boot/dsh is source resolve', (t) => {
+  const dir = tempDir(t)
+  const bootDir = path.join(dir, 'dsh-app-boot')
+  writeJson(path.join(bootDir, 'package.json'), { name: '@deepseek-ai/dsh-app-boot', version: '0.3.0-rc.2' })
+  const r = resolveRuntimeVersion({
+    env: {}, resourceDirs: [],
+    profileDir: dir,
+    requireFrom: (name) => { if (name === '@deepseek-ai/dsh-app-boot/package.json') return path.join(bootDir, 'package.json'); throw new Error('not found') },
   })
-  assert.equal(resolved.version, '0.2.1-rc.2')
-  assert.equal(resolved.source, 'config')
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'resolve')
+  assert.match(r.provenance, /dsh-app-boot/)
 })
 
-runtime.it('DSH_VERSION / DSH_DESKTOP_VERSION are read from the environment with source "env"', () => {
-  for (const key of ['DSH_VERSION', 'DSH_DESKTOP_VERSION']) {
-    const resolved = runtime.ns.resolveRuntimeVersion({
-      config: {},
-      env: { [key]: '0.2.1-rc.2' },
-      requireFrom: () => {
-        throw new Error('nothing resolvable')
-      },
-      asarDirs: [],
-    })
-    assert.equal(resolved.version, '0.2.1-rc.2', `${key} must be honoured`)
-    assert.equal(resolved.source, 'env', `${key} must be attributed to the environment`)
+test('Electron resources: app.asar/dsh/node_modules/@deepseek-ai/dsh is source asar', (t) => {
+  const resources = tempDir(t)
+  writeJson(path.join(resources, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), { version: '0.3.0-rc.2' })
+  const r = resolveRuntimeVersion({ env: {}, resourceDirs: [resources], requireFrom: () => { throw new Error('no') } })
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'asar')
+  assert.equal(r.provenance, 'app.asar/dsh/node_modules/@deepseek-ai/dsh/package.json')
+})
+
+test('Electron resources: unpacked app/dsh layout is supported', (t) => {
+  const resources = tempDir(t)
+  writeJson(path.join(resources, 'app', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-app-boot', 'package.json'), { version: '0.3.0-rc.3' })
+  const r = resolveRuntimeVersion({ env: {}, resourceDirs: [resources], requireFrom: () => { throw new Error('no') } })
+  assert.equal(r.version, '0.3.0-rc.3')
+  assert.equal(r.source, 'asar')
+  assert.match(r.provenance, /^app\/dsh\//)
+})
+
+test('legacy resources layouts (app.asar/dsh/package.json, desktop-runtime.json, runtime.json) work', (t) => {
+  const a = tempDir(t)
+  writeJson(path.join(a, 'app.asar', 'dsh', 'package.json'), { version: '0.3.0-rc.1' })
+  assert.equal(resolveRuntimeVersion({ env: {}, resourceDirs: [a], requireFrom: () => { throw new Error('no') } }).version, '0.3.0-rc.1')
+
+  const b = tempDir(t)
+  writeJson(path.join(b, 'app.asar', 'dsh', 'desktop-runtime.json'), { release: { version: '0.3.0-rc.2' } })
+  const rb = resolveRuntimeVersion({ env: {}, resourceDirs: [b], requireFrom: () => { throw new Error('no') } })
+  assert.equal(rb.version, '0.3.0-rc.2')
+  assert.match(rb.provenance, /desktop-runtime\.json/)
+
+  const c = tempDir(t)
+  writeJson(path.join(c, 'runtime', 'primary-runtime', 'runtime.json'), { desktopVersion: '0.3.0-rc.2' })
+  const rc = resolveRuntimeVersion({ env: {}, resourceDirs: [c], requireFrom: () => { throw new Error('no') } })
+  assert.equal(rc.version, '0.3.0-rc.2')
+  assert.equal(rc.source, 'asar')
+})
+
+test('runtime/primary-runtime/runtime.json is a last-resort resources probe', (t) => {
+  const resources = tempDir(t)
+  writeJson(path.join(resources, 'runtime', 'primary-runtime', 'runtime.json'), { desktopVersion: '0.3.0-rc.5' })
+  const r = resolveRuntimeVersion({ env: {}, resourceDirs: [resources], requireFrom: () => { throw new Error('no') } })
+  assert.equal(r.version, '0.3.0-rc.5')
+  assert.equal(r.source, 'asar')
+})
+
+test('environment variables are the lowest-confidence fallback', () => {
+  const a = resolveRuntimeVersion({ env: { DSH_VERSION: '0.3.0-rc.2' }, resourceDirs: [], requireFrom: () => { throw new Error('no') } })
+  assert.equal(a.version, '0.3.0-rc.2')
+  assert.equal(a.source, 'env')
+  const b = resolveRuntimeVersion({ env: { DSH_DESKTOP_VERSION: '0.3.4' }, resourceDirs: [], requireFrom: () => { throw new Error('no') } })
+  assert.equal(b.version, '0.3.4')
+  assert.equal(b.source, 'env')
+})
+
+test('invalid environment versions are ignored and nothing found yields unknown', () => {
+  const r = resolveRuntimeVersion({ env: { DSH_VERSION: 'latest', DSH_DESKTOP_VERSION: '0.3' }, resourceDirs: [], requireFrom: () => { throw new Error('no') } })
+  assert.equal(r.version, '')
+  assert.equal(r.source, 'unknown')
+})
+
+test('resolveRuntimeVersionAsync returns the override without probing', async () => {
+  const r = await resolveRuntimeVersionAsync({ config: { runtimeVersionOverride: '0.3.0-rc.2' }, env: {}, resourceDirs: [] })
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'config')
+})
+
+test('profileDirFromEnv/profileNameFromEnv read the DSH variables only', () => {
+  assert.equal(profileDirFromEnv({ DSH_PROFILE_DIR: ' C:\\profiles\\desktop ' }), 'C:\\profiles\\desktop')
+  assert.equal(profileDirFromEnv({}), '')
+  assert.equal(profileNameFromEnv({ DSH_PROFILE: 'desktop', DSH_PROFILE_DIR: 'x\\other' }), 'desktop')
+  assert.equal(profileNameFromEnv({ DSH_PROFILE_DIR: 'C:\\profiles\\desktop' }), 'desktop')
+  assert.equal(profileNameFromEnv({}), 'unknown')
+})
+
+test('profileDirFromContext prefers profileContext.dir over env and paths', (t) => {
+  const dir = tempDir(t)
+  writeJson(path.join(dir, 'package.json'), { name: 'profile' })
+  const ctx = {
+    baseDir: 'C:\\should-not-win',
+    get(name) { return name === 'profileContext' ? { dir, name: 'desktop-ctx' } : undefined },
   }
+  assert.equal(profileDirFromContext(ctx, { DSH_PROFILE_DIR: 'C:\\env-should-lose' }), dir)
+  assert.equal(profileNameFromContext(ctx, { DSH_PROFILE: 'env-name' }), 'desktop-ctx')
 })
 
-runtime.it('a resolvable runtime manifest is attributed to "resolve"', async () => {
-  const fixture = await fixturePackages({ '@deepseek-ai/dsh-app-boot': { version: '0.2.1-rc.2' } })
-  try {
-    const resolved = runtime.ns.resolveRuntimeVersion({
-      config: {},
-      env: {},
-      requireFrom: fixture.resolve,
-      resourceDirs: [],
-    })
-    assert.equal(resolved.version, '0.2.1-rc.2')
-    assert.equal(resolved.source, 'resolve')
-  } finally {
-    await fixture.cleanup()
-  }
+test('profileDirFromContext falls back to env, ctx.baseDir and DSH_HOME+DSH_PROFILE', (t) => {
+  const envDir = tempDir(t)
+  writeJson(path.join(envDir, 'package.json'), {})
+  assert.equal(profileDirFromContext({ get() { return undefined } }, { DSH_PROFILE_DIR: envDir }), envDir)
+  assert.equal(profileDirFromContext({ baseDir: envDir, get() { return undefined } }, {}), envDir)
+  const home = tempDir(t)
+  const named = path.join(home, 'profiles', 'web')
+  writeJson(path.join(named, 'package.json'), {})
+  assert.equal(profileDirFromContext({ get() { return undefined } }, { DSH_HOME: home, DSH_PROFILE: 'web' }), named)
+  assert.equal(profileDirFromContext(undefined, {}), '')
 })
 
-runtime.it('nothing resolvable degrades to {version:"", source:"unknown"} and never throws', () => {
-  const resolved = runtime.ns.resolveRuntimeVersion({
-    config: {},
-    env: {},
-    requireFrom: () => {
-      throw new Error('Cannot find module')
-    },
-    asarDirs: [],
+test('profileDirFromContext handles pluginManager directory hints and file URLs', (t) => {
+  const dir = tempDir(t)
+  writeJson(path.join(dir, 'package.json'), {})
+  const ctx = { get(name) { return name === 'pluginManager' ? { profileDir: dir } : undefined } }
+  assert.equal(profileDirFromContext(ctx, {}), dir)
+  const url = new URL('file:///' + dir.replace(/\\/g, '/') + '/').href
+  const fromUrl = profileDirFromContext({ baseUrl: url, get() { return undefined } }, {})
+  // A file: URL keeps forward slashes; resolve() normalises separators/trailing slash.
+  assert.equal(path.resolve(fromUrl), path.resolve(dir))
+})
+
+test('profileNameFromDir prefers explicit env/name then basename', (t) => {
+  const dir = tempDir(t)
+  assert.equal(profileNameFromDir(dir, { DSH_PROFILE: 'desktop' }), 'desktop')
+  assert.equal(profileNameFromDir(dir, {}), path.basename(dir))
+  assert.equal(profileNameFromDir(dir, {}, 'named'), 'named')
+  assert.equal(profileNameFromDir('', {}), 'unknown')
+})
+
+test('makeRequire returns a require-like resolver anchored at the directory', (t) => {
+  const dir = tempDir(t)
+  const req = makeRequire(dir)
+  assert.equal(typeof req.resolve, 'function')
+  writeJson(path.join(dir, 'node_modules', 'mini-pkg', 'package.json'), { name: 'mini-pkg', version: '1.2.3', main: 'index.js' })
+  writeFileSync(path.join(dir, 'node_modules', 'mini-pkg', 'index.js'), 'module.exports = 1\n')
+  const pkgFile = req.resolve('mini-pkg/package.json')
+  assert.equal(JSON.parse(readFileSync(pkgFile, 'utf8')).version, '1.2.3')
+})
+
+test('resolvePackageDir resolves a package directory and returns empty for unknown packages', (t) => {
+  const dir = tempDir(t)
+  const pkgDir = path.join(dir, 'node_modules', 'demo-plugin')
+  writeJson(path.join(pkgDir, 'package.json'), { name: 'demo-plugin', version: '1.0.0', main: 'index.js' })
+  writeFileSync(path.join(pkgDir, 'index.js'), 'module.exports = 1\n')
+  assert.equal(path.normalize(resolvePackageDir('demo-plugin', dir)), path.normalize(pkgDir))
+  assert.equal(resolvePackageDir('no-such-package-xyz', dir), '')
+  assert.equal(resolvePackageDir('', dir), '')
+  assert.equal(resolvePackageDir('demo-plugin', ''), '')
+})
+
+test('resolveInstalledVersion uses an injected requireFrom resolver and reports source resolve', (t) => {
+  const dir = tempDir(t)
+  const pkg = path.join(dir, 'demo')
+  const file = path.join(pkg, 'package.json')
+  writeJson(file, { name: 'demo', version: '2.3.4' })
+  const r = resolveInstalledVersion('demo', { env: {}, profileDir: '', requireFrom: (name) => { if (name === 'demo/package.json') return file; throw new Error('no') } })
+  assert.equal(r.version, '2.3.4')
+  assert.equal(r.source, 'resolve')
+  assert.equal(r.package, 'demo')
+})
+
+test('resolveInstalledVersion resolves from the profile node_modules and reports source profile', (t) => {
+  const dir = tempDir(t)
+  const pkg = path.join(dir, 'node_modules', '@deepseek-ai', 'dsh-web')
+  writeJson(path.join(pkg, 'package.json'), { name: '@deepseek-ai/dsh-web', version: '0.3.0-rc.2' })
+  const r = resolveInstalledVersion('@deepseek-ai/dsh-web', { profileDir: dir, env: {}, resourceDirs: [] })
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'profile')
+})
+
+test('resolveInstalledVersion falls back to the DSH installation anchor', (t) => {
+  const root = tempDir(t)
+  const scope = path.join(root, 'app.asar', 'dsh', 'node_modules', '@deepseek-ai')
+  const pkg = path.join(scope, 'dsh-tools')
+  writeJson(path.join(pkg, 'package.json'), { name: '@deepseek-ai/dsh-tools', version: '0.3.0-rc.2' })
+  const r = resolveInstalledVersion('@deepseek-ai/dsh-tools', {
+    env: {}, profileDir: path.join(root, 'empty-profile'),
+    installDir: path.join(scope, 'dsh'),
   })
-  assert.equal(resolved.version, '')
-  assert.equal(resolved.source, 'unknown')
+  assert.equal(r.version, '0.3.0-rc.2')
+  assert.equal(r.source, 'installation')
 })
 
-runtime.it('garbage manifests are rejected rather than reported as a version', () => {
-  for (const manifest of [{}, { version: '' }, { version: 'not-a-version' }, { version: 42 }, null]) {
-    const resolved = runtime.ns.resolveRuntimeVersion({
-      config: {},
-      env: {},
-      requireFrom: () => manifest,
-      asarDirs: [],
-    })
-    assert.equal(resolved.version, '', `manifest ${JSON.stringify(manifest)} must not yield a version`)
-    assert.equal(resolved.source, 'unknown')
-  }
-})
-
-runtime.it('resolveRuntimeVersion never throws for hostile inputs', () => {
-  const hostile = [
-    {},
-    { config: null, env: null, requireFrom: null, asarDirs: null },
-    { config: { runtimeVersionOverride: 42 } },
-    { config: { runtimeVersionOverride: '   ' } },
-    { env: { DSH_VERSION: '   ' } },
-    { requireFrom: () => { throw new Error('boom') } },
-    { requireFrom: () => { throw new Error('boom') }, asarDirs: ['C:\\nonexistent\\path'] },
-  ]
-  for (const options of hostile) {
-    assert.doesNotThrow(() => runtime.ns.resolveRuntimeVersion(options), JSON.stringify(options))
-    const resolved = runtime.ns.resolveRuntimeVersion(options)
-    assert.ok(CONTRACT_SOURCES.includes(resolved.source), `unexpected source ${resolved.source}`)
-  }
-})
-
-runtime.it('every returned source is one of the five contract literals (exhaustive)', () => {
-  const scenarios = [
-    { config: { runtimeVersionOverride: '0.2.1-rc.2' }, env: {}, requireFrom: () => { throw new Error('x') }, asarDirs: [] },
-    { config: {}, env: { DSH_VERSION: '0.2.1-rc.2' }, requireFrom: () => { throw new Error('x') }, asarDirs: [] },
-    { config: {}, env: {}, requireFrom: () => ({ version: '0.2.1-rc.2' }), asarDirs: [] },
-    { config: {}, env: {}, requireFrom: () => { throw new Error('x') }, asarDirs: [] },
-  ]
-  for (const options of scenarios) {
-    const resolved = runtime.ns.resolveRuntimeVersion(options)
-    assert.ok(CONTRACT_SOURCES.includes(resolved.source), `source ${resolved.source} is outside the contract`)
-  }
-})
-
-runtime.it('resolveInstalledVersion reports "unknown" for a package that is not installed', () => {
-  const resolved = runtime.ns.resolveInstalledVersion('@deepseek-ai/dsh-definitely-not-installed', {
-    requireFrom: () => {
-      throw new Error("Cannot find module '@deepseek-ai/dsh-definitely-not-installed/package.json'")
-    },
-  })
-  assert.equal(resolved.version, '')
-  assert.equal(resolved.source, 'unknown')
-})
-
-runtime.it('resolveInstalledVersion reads a resolved package manifest', async () => {
-  const fixture = await fixturePackages({ '@deepseek-ai/cordis': { version: '4.0.5' } })
-  try {
-    const resolved = runtime.ns.resolveInstalledVersion('@deepseek-ai/cordis', {
-      requireFrom: fixture.resolve,
-    })
-    assert.equal(resolved.version, '4.0.5')
-    assert.equal(resolved.source, 'resolve')
-  } finally {
-    await fixture.cleanup()
-  }
-})
-
-runtime.it('resolveInstalledVersion reports "unknown" when the manifest is unreadable or versionless', async () => {
-  const fixture = await fixturePackages({ '@deepseek-ai/dsh-broken': {} })
-  try {
-    const resolved = runtime.ns.resolveInstalledVersion('@deepseek-ai/dsh-broken', {
-      requireFrom: fixture.resolve,
-    })
-    assert.equal(resolved.version, '')
-    assert.equal(resolved.source, 'unknown')
-  } finally {
-    await fixture.cleanup()
-  }
-})
-
-runtime.it('resolveInstalledVersion never throws, whatever the resolver does', () => {
-  for (const requireFrom of [
-    () => { throw new Error('boom') },
-    () => null,
-    () => ({}),
-    () => ({ version: 'not-a-version' }),
-    undefined,
-  ]) {
-    assert.doesNotThrow(() => runtime.ns.resolveInstalledVersion('@deepseek-ai/x', { requireFrom }))
+test('resolveInstalledVersion returns unknown for missing/invalid packages without throwing', () => {
+  for (const name of ['', 'no-such-pkg', null, undefined]) {
+    const r = resolveInstalledVersion(name, { env: {}, profileDir: '', requireFrom: () => { throw new Error('no') } })
+    assert.equal(r.version, '')
+    assert.equal(r.source, 'unknown')
   }
 })

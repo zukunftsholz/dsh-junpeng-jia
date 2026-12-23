@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Compatibility & Update Watch",
-    "description": "Deep-checks every third-party plugin against the running DSH version and files a graded GitHub update request when both the plugin and the runtime agree it is unsupported."
+    "description": "Evidence-based compatibility checks for third-party DSH plugins: explains each verdict, groups duplicate findings by root cause, and offers a preview-first GitHub update request only when the plugin and the running Harness both show a corroborated failure."
   }
 }

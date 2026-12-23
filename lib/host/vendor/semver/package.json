@@ -1,0 +1,34 @@
+{
+  "name": "semver",
+  "version": "7.8.6",
+  "description": "The semantic version parser used by npm.",
+  "license": "ISC",
+  "author": "GitHub Inc.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/npm/node-semver.git"
+  },
+  "main": "index.js",
+  "type": "commonjs",
+  "private": true,
+  "engines": {
+    "node": ">=10"
+  },
+  "dshVendor": {
+    "upstream": "semver@7.8.6",
+    "source": "DeepSeek Harness 0.3.0-rc.2 desktop install: resources/app.asar/dsh/node_modules/semver (resolved by @deepseek-ai/dsh-app-boot)",
+    "copied": [
+      "index.js",
+      "classes/",
+      "functions/",
+      "internal/",
+      "ranges/",
+      "LICENSE"
+    ],
+    "modifications": [
+      "added type: commonjs so the CommonJS sources load from this ESM package",
+      "added private: true and dshVendor provenance metadata",
+      "dropped upstream devDependencies, bin, files, tap and templateOSS metadata"
+    ]
+  }
+}

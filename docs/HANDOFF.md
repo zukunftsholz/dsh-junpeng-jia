@@ -1,239 +1,162 @@
-# 交接文档 — dsh-junpeng-jia（给 Codex）
+# 交接文档 — dsh-junpeng-jia v0.3.0
 
-> 生成时间：2026-10-18 · 交接人：Team Lead（多智能体开发）· 接手人：Codex
-> 状态：**功能已实现、已安装进 desktop profile、静态与运行期验证均通过；UI 视觉与真实 GitHub 自动提交尚未人工验收。**
+> 目标运行时：DeepSeek Harness **0.3.0-rc.4**（Desktop，profile `desktop`）。
+> 更新：2026-12-23（Asia/Singapore）。本文件取代 v0.1.0 的旧交接内容；旧事实仅保留在 git 历史中。
 
 ## 0. 一句话现状
 
-一个零构建的 DSH 插件（Host + Client 两半），在 Plugins 页为第三方插件提供「深度兼容性检测」与「分级催更（GitHub issue 草稿/自动提交）」。代码、契约、测试、验证文档齐备；剩余工作集中在**视觉验收、真实 GitHub 端到端、若干健壮性加固**。
+插件代码、元数据、测试、文档已升级到 **v0.3.0**：schema 3 的**按根因类别**资格模型（`issueCategories`: admission-incompatible / runtime-failure / packaging-defect / api-defect；`eligible` 可人工草稿，`autoEligible` 限政策确认/运行期观测），Factor A/B 与 `corroborated` 仅作诊断；配套根因聚合、v2 离线签名（兼容 v1 窗口）、`recheck`、草稿/提交分账、**预览 + 一次性 token 确认**的自动催更流程，以及重做后的 Client 工作台（badge / 详情 section / Compatibility tab / 设置与 Token / 预览确认 / 历史）。
 
-## 0.1 发布信息（已推送）
+**验证摘要**：
 
-| 项 | 值 |
-| --- | --- |
-| 仓库 | https://github.com/zukunftsholz/dsh-junpeng-jia |
-| 分支 | `main`（commit `1afb0d2`） |
-| Tag | `v0.1.0`（annotated，指向同一提交） |
-| 仓库布局 | **仓库根 = 插件包**（`package.json` 在根目录） |
-| 安装（git） | `plugin_manager install_bundle {"target": "https://github.com/zukunftsholz/dsh-junpeng-jia"}` |
-| 本地安装 | 已从仓库根重装并验证（`application: applied`），插件自报 repo `zukunftsholz/dsh-junpeng-jia` 且为 green |
-| 打包产物 | `npm pack` 17 文件 / 59.7 kB（未上传 Release，按用户要求只推代码与 tag） |
-## 1. 环境与运行时事实
+- 已完成：静态门禁 33 项、**1238 个纯 Node 离线测试**、DSH 0.3.0-rc.4 源码级对照与真实实例验收。
+- **真实实例已验证**：`plugin_manager` 启用/热重载返回 `applied`；`include:junpengjia` Config 为 `schema`；三个 Client 槽位 occupants 均 active；Agent 工具 `junpengjia` 的 status/check/draft 可用；真实 UI 的 Compatibility tab、badge、详情 section、设置保存/非法值拒绝、Token 写入掩码/清除、草稿与自动提交预览均走通。
+- schema 3 热重载后：`dsh-junpeng-jia@0.3.0` GREEN/clear；6 个第三方 bundle 为 red 2 / yellow 0 / green 4 / unknown 0；`dsh-reasoning-effort` 与 `dsh-searxng` 为 RED/`admission-incompatible`、flags `[eligible, auto]`，草稿生成返回 `DRAFTED`。
+- 状态文件 `.junpeng-jia/state.json` 由插件正常读写；默认 `autoNudge=false`、`draftOnly=true`，自动提交需显式开启并在预览中确认。
+
+## 1. 环境事实（只读记录）
 
 | 事实 | 值 |
 | --- | --- |
-| DSH 版本 | `0.2.1-rc.2`（Desktop runtime `@deepseek-ai/dsh-desktop-runtime`） |
-| Cordis / Loader | `4.0.5` / `1.0.6` |
-| 目标 profile | `desktop`，`C:\Users\Mutou\.dsh\profiles\desktop` |
-| Web GUI | `http://127.0.0.1:51811` |
-| 工作区 | `C:\dsh_projects\dsh-junpeng-jia` |
-| 安装形态 | `pnpm link:` → 插件目录是**工作区实时链接**，改代码后需重载 bundle 才生效 |
-| 当前安装状态 | 已安装并启用；Config entry `include:junpengjia`，`status: schema` |
-| 状态文件 | `<profile>\.junpeng-jia\state.json`（本次验证后已删除，去重窗口从零开始） |
-| 已装第三方插件 | `dsh-zgit@0.2.2`、`dsh-searxng@0.4.0`、`dsh-sekaisync-connect@0.3.9-alpha`、`dsh-reasoning-effort@0.8.1`、`dsh-junpeng-jia@0.1.0` |
+| 目标 / 参考 DSH 版本 | `0.3.0-rc.4`（`Runtime.getVersion()` 在崩溃前查询为 0.3.0-rc.4） |
+| DSH 安装包 | `...\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh` |
+| DSH 准入使用的 semver | `...\resources\app.asar\dsh\node_modules\semver` **7.8.6**（不是 Electron 顶层 `app.asar\node_modules\semver` 7.8.5） |
+| Cordis / Schemastery / Typert protocol | 4.2.0 / 3.20.0 / 0.3.0-rc.4 |
+| 插件自身 | `dsh-junpeng-jia@0.3.0`，`private:true`，`type:module`，零依赖安装 |
+| `engines` | `dsh: "^0.3.0-rc.4"`，`node: "^24.22.3 || >=26.13.1"` |
+| peers（仅文档/解析，不参与准入） | cordis `~4.2.0`，schemastery `~3.20.0`，dsh-typert-protocol `>=0.3.0-rc.4 <0.4.0-0` |
+| 本机测试 Node | v24.22.1（低于 `engines.node` 要求；仅用于纯 JS 测试，未发现语法/运行时问题） |
+| 本机 `dsh` CLI | 不在 PATH；不要用 shell 改 profile |
 
-> 注意：本机 `dsh` 不在 PATH；不要尝试 `dsh ...` 命令。包管理一律走 `plugin_manager` 工具。
+## 2. 文件地图
 
-## 2. 交付物地图
-
-```
-仓库根 = 插件包（可直接按 git 地址安装）
-  package.json        manifest + dsh.bundle.patch / dsh.client / engines.dsh / peerDependencies / repository
-  cordis.patch.yml    插入行 id=junpengjia
-  locale/{en,zh}.json 显示标题与描述（正式文案，不出现人名）
-  icon.svg            64×64 盾牌+气泡
-  README.md           安装、设置、隐私、验证、目录说明
-  LICENSE             MIT
-  lib/
-    index.js          Host 入口：注册服务、agent 工具、plugin-manager/changed 失效
-    config.js         Schemastery Config（含 .volatile() 可编辑项）
-    contract.js       共享常量：命名空间、方法名、finding codes、默认值
-    client.js         浏览器半侧（单文件）：badge / section / tab + TYPERT_REMOTE
-    host/
-      runtime.js      运行版本解析（config→app-boot→dsh→asar→env）+ profile 目录解析 + 包目录解析
-      semver.js       零依赖 semver（含预发布参与匹配）
-      inspect.js      四层检测引擎 + 分级 + 去重签名
-      github.js       仓库解析、issue 生成、草稿 URL、GitHub API 提交与状态映射
-      store.js        状态持久化（原子写、损坏备份、去重、历史、报告缓存）
-      service.js      TypertRemoteService（namespace junpengjia，7 个方法）
-docs/
-  BLUEPRINT.md        设计蓝图 + 0.2.1-rc.2 新特性分析 + 官方准入语义
-  API-CONTRACT.md     Host⇄Client 契约（方法、返回、分级表）
-  VERIFY.md           验证计划 + 本次实测结果快照
-  HANDOFF.md          本文档
-scripts/verify.mjs    27 项静态门禁（负向控制已验证会红）
-test/                 193 个 node:test 用例（semver/inspect/github/runtime）
-```
-
-## 3. 设计要点（改代码前必读）
-
-### 3.1 双因素分级（唯一权威：`docs/API-CONTRACT.md` 分级表）
-
-- **Factor A（插件侧）** = `manifest` + `resolution` + `symbols` 三层。
-- **Factor B（运行时侧）** = DSH 自身准入：`compatibility.json` 豁免、未豁免的版本越界、Loader 真实 fiber 状态。
-- **red 必须两侧都有 `fail`**；任一侧只有 `warn` 或单侧 fail → yellow；两侧通过 → green；运行时版本未知 → unknown。
-- 只有 red 才 `eligible`，才允许催更。
-
-### 3.2 官方准入语义（复刻 `dsh-app-boot`，勿改）
-
-1. 声明了 `engines.dsh` → **只有它生效，peerDependencies 被忽略**；
-2. 否则 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 的 peer 范围必须全部匹配；
-3. **预发布参与范围匹配**（`0.2.1-rc.2` 满足 `>=0.2.0-rc.1 <0.3.0-0`），不要用 node-semver 的 same-tuple 排除；
-4. 空/非法 `engines.dsh` = 不兼容；两者都未声明 = 无约束（info）；
-5. 豁免键是精确 `package@version` → 精确运行时版本列表。
-
-### 3.3 四层检测（只读，不执行第三方代码）
-
-| 层 | 数据源 | 典型 fail |
-| --- | --- | --- |
-| manifest | 包目录的 `package.json` | peer/engines 越界、patch 缺失、client.platform≠web |
-| resolution | 运行时解析到的实际版本 | peer 无法解析/版本缺失 |
-| symbols | 入口文本里的 `export const inject=[...]` + 活 `ctx.get(key)`；`dsh.client.external` vs `clientModules.graph()` | 服务缺失、external 模块不在图里 |
-| activation | `pluginManager.listBundles/listPlugins` | row fiber failed、bundle error、unaddressable |
-
-### 3.4 催更
-
-- 仓库：`repository.url` / `bugs.url` / Config `repoOverrides`，仅 GitHub。
-- 草稿：`https://github.com/<o>/<r>/issues/new?title=&body=`。
-- 自动：`POST /repos/{o}/{r}/issues`，映射 401/403/404/410/422/429。
-- 去重：`sha256(pkg@version|runtime|sorted fail codes|missing symbols)`，同 `(repo,pkg,signature)` 在 `renudgeAfterDays` 内只提一次；`maxIssuesPerDay` 限流。
-- 隐私：issue 正文只含版本/平台/失败项/复现步骤；**不得**出现绝对路径、用户名、会话内容、token。
-
-### 3.5 传输层（第三方零构建插件的关键）
-
-Host 侧 `TypertRemoteService` + **手动** `Remote(name)` 打标（Node 无装饰器语法）；
-Client 侧手写 `TYPERT_REMOTE` 描述符（strict codec 占位，网关只校验 `mode` 不调用 `create()`），
-`ctx.remote.$mount()` 后在 `ctx.inject(['remote.junpengjia', ...])` 子 fiber 里注册 UI。
-**所有 Remote 方法形参必须是单标识符**（SRC 回退按参数名解析）。
-
-## 4. 验证方法（照抄即可）
-
-```powershell
-cd C:\dsh_projects\dsh-junpeng-jia
-node scripts/verify.mjs
-node --test "test/*.test.mjs"    # 注意：Node 24 不接受裸目录参数
+```text
+package.json                     v0.3.0，DSH 0.3 的 engines/peers/client/bundle 声明
+cordis.patch.yml                 id=junpengjia -> name=dsh-junpeng-jia，config: {}
+locale/{en,zh}.json              Plugin Manager 显示的 meta.title/description（同一 key 集）
+icon.svg                         保留的原创图标
+README.md                        英文主文档（v0.3.0）
+docs/API-CONTRACT.md             10 个 Remote 方法、Report v2、Nudge 流程的权威 Wire 契约
+docs/BLUEPRINT.md                设计与 0.3 API 接线说明
+docs/VERIFY.md                   验证计划 + 最终快照
+docs/HANDOFF.md                  本文件
+lib/index.js                     Host 入口：ctx.plugin(Service, config) + junpengjia agent tool + plugin-manager/changed 失效
+lib/config.js                    Schemastery Config（7 个 volatile 可写字段 + 只读预算/上限）
+lib/contract.js                  常量：REMOTE_METHODS(10)/REMOTE_PARAMETERS、CODES、BLOCKERS、VERDICT_REASONS、DEFAULTS
+lib/client.js                    零构建单文件 Client（React 19，仅 require('react')）
+lib/host/admission.js            与 dsh-app-boot 0.3.0-rc.4 等价的准入判定（engines 优先、workspace peers、畸形、豁免）
+lib/host/semver.js               vendored node-semver@7.8.6 的 ESM 包装（空范围按 DSH 规则拒绝）
+lib/host/vendor/semver/**        上游 semver@7.8.6 运行时文件 + LICENSE + VENDOR.md（package.json 设 type=commonjs）
+lib/host/signature.js            v2 签名（root causes + runtimeLine）+ legacy v1 + canonicalJson
+lib/host/runtime.js              0.3 ASAR/DSH_INSTALL_DIR/profileContext 探测、严格版本、profile→installation 包解析
+lib/host/redact.js               路径/URL userinfo/UUID 脱敏、诊断清洗、fail-closed 路径检测
+lib/host/inspect.js              四层检测 → Report schema 3（Factor A/B、causes、issueCategories、coverage、eligibility/autoEligible/blockers、签名）
+lib/host/github.js               GitHub 仓库解析（override > manifest > source）、受控 issue 模板、draftUrl、POST 状态映射
+lib/host/store.js                schema 2 状态：nudges/signatures/reports + 独立 daily 额度台账（不随历史截断）、v1 兼容、草稿不占窗、filed/uncertain 记账、缓存 identity 仅持久化 SHA-256 摘要、storage.status()
+lib/host/settings.js             纯校验（validatePatch all-or-nothing、validateToken、范围；严格 SemVer 拒绝前导 v）
+lib/host/render.js               Agent 工具纯文本渲染（report/status/preview；绝不打印 confirmation token）
+lib/host/service.js              JunpengJiaService：10 个 Remote、缓存/generation、preview/confirm 状态机、配置/凭据/汇总
+scripts/verify.mjs               33 项静态门禁
+test/                            12 个 node:test 文件，共 1238 用例
+test/_mocks/                     仅测试用 Typert/Schemastery runtime 替身
 ```
 
-期望：`27 passed, 0 failed`；`193 tests, 193 pass, 0 fail`。
+`diagnostics`/`tmp/` 不属于交付包；内部审计资料由 `.gitignore` 排除，不进入公开仓库或交付包。
 
-运行期（免审批、只读）：
+## 3. 判定语义（代码权威，摘要）
 
-- `cordis_inspect_query` Host `Config.listConfigs` `{name:"dsh-junpeng-jia"}` → 应有 entry，`status: schema`
-- Client `Slots.listSubTree` 分别以 `plugins.detail.badge` / `plugins.detail.section` / `plugins.tab` 为 root
-  → occupants 应含 `junpengjia-badge` / `junpengjia-section` / `junpengjia-tab` 且 `active: true`
-- Host `Tool.listTools` → 应含 `junpengjia`
+### 3.1 准入（Factor A 的 manifest 层 + 对齐 DSH）
 
-功能（通过 agent 工具，与 UI 共用同一服务）：
+`lib/host/admission.js` 复刻 `dsh-app-boot/src/plugin-compatibility.ts`：
 
-```
-junpengjia {action:"status"}
-junpengjia {action:"check", name:"dsh-zgit"}
-junpengjia {action:"nudge", name:"dsh-searxng", mode:"draft"}
-```
+1. `engines` 存在时必须为 plain object；`engines.dsh` 存在时必须为 string；否则 malformed → DSH 拒绝。
+2. 有 `engines.dsh` 时它**单独**决定；`peerDependencies` 完全不校验/不参与；空/非法/`workspace:` 范围不满足。
+3. 没有 `engines.dsh` 时 `peerDependencies`（若存在）必须为 plain object，每个 range 必须为 string；仅 `@deepseek-ai/dsh` 与 `@deepseek-ai/dsh-*` 生效；`workspace:^/~/*` 替换为当前 runtime（满足），其它 `workspace:` 按普通 semver（不满足）。
+4. 预发布参与；`satisfies(runtime, range, {includePrerelease:true})`；范围必须 `trim() !== ''`。
+5. 豁免：精确 `name@version -> [runtime...]`。当豁免实际遮盖未满足要求（或无错误且存在未满足项）时产生 `dsh.exempted` warn；被豁免的版本仍使 `exempted` 成为 blocker（声明范围本来就满足时不会仅因列表存在而告警）。
+6. 额外打包检查：`dsh.bundle.patch` string 或 string[]（逐项须为包内存在文件）、`dsh.bundle.platforms`、`dsh.client.platform/inject/external/immediately` 与 `exports['./client']`。
 
-**改完代码如何生效**：`plugin_manager set_bundle target=dsh-junpeng-jia enabled=false`，再 `enabled=true`。
-不要手动改 profile 的 `package.json` / `cordis.patch.yml`，也不要跑 pnpm。
+semver 使用 vendored **7.8.6**（不是自研）；`satisfies` 强制 includePrerelease、空范围拒绝；`validRange('')===false`；`runtimeLine` 使用 major.minor.0 供签名。
 
-## 5. 本次实测基线（2026-10-18）
+### 3.2 证据类别与状态（schema 3）
 
-| 项 | 结果 |
-| --- | --- |
-| 静态门禁 | 27/27 |
-| 单测 | 193/193 |
-| 安装 | `application: applied` |
-| 三个槽位 | 全部 occupant active |
-| 运行时版本 | `0.2.1-rc.2`，source `resolve` |
-| profile 显示 | `desktop` |
-| dsh-zgit | green（repo `zukunftsholz/dsh-zgit`） |
-| dsh-sekaisync-connect | green |
-| dsh-reasoning-effort | yellow（2 warn） |
-| **dsh-searxng** | **red**（peer 要求 `<0.2.0`；bundle `incompatible-version`；`dsh.denied`） |
-| 催更草稿 | `drafted`，URL 可打开；正文无本机路径 |
-| 二次催更 | `duplicate` |
-| 状态落盘 | `<profile>\.junpeng-jia\state.json`，含 nudge 历史与签名 |
+- **Factor A / B 是诊断轴**：A 是 manifest/resolution/symbols 中 `admissionInput:true` 的静态 findings；B 是 Plugin Manager `bundle.error` 与 Loader `fiberPhase:'failed'` 等 observed 证据。`disabled` 无当前 bundle error / 无匹配已结算 Loader row / 未观测 → B=`unknown`；当前 bundle.error（即使 enabled=false）仍计入；`admission.observed` 只认真实 row/error，不让空 `listPlugins()` 得到假 green。
+- **资格由 `Report.issueCategories[]` 决定（schema 3）**，不是 `both fail` 门槛：`admission-incompatible`（A version-admission fail 与/或 DSH incompatible-version；有 DSH error 才 `policy-confirmed`，否则 `static`）、`runtime-failure`（Loader row failed 或非平台 bundle.error，A pass 也成立，auto 可用）、`packaging-defect`（manifest bundle/client/packaging 规则，或 unsupported-platform）、`api-defect`（必需静态 inject / client external 缺失，static）。
+- 每个 category：`id,severity,summary,policyConfirmed,runtimeObserved,autoEligible,draftEligible:true,coverageComplete:true,confidence,causeKeys,findingCodes`。排序 autoEligible 优先、再按 `ISSUE_CATEGORIES`。`autoEligible = eligible && some(category.autoEligible)`；静态类别只可人工草稿，auto preview `autoBlockers` 有 `category_draft_only`。
+- `grade`：有 confirmed category → `red`；否则有 fail/warn → `yellow`；未知覆盖 → `unknown`；两侧 pass → `green`；runtime 未知 → `unknown`。`verdictReason` = 单类别 id / `multiple-issues` / `runtime-unknown|clear|warnings|unobserved|incomplete-coverage|unclassified-failure`。旧 `both-fail.../only-*-fail` 与 `cause_not_correlated` 已移除。
+- `blockers`（contract.BLOCKERS）：`not_red`, `repo_missing`, `evidence_incomplete`, `runtime_override`, `exempted`, `unobserved_runtime`。`eligible = grade==='red' && repo && !runtimeOverrideActive && !exempted`；`coverage.sufficient` 表示有 confirmed category，`evidence_incomplete` 只在无类别且 `coverage.complete=false` 时出现（unrelated skipped probes 不否决 positive finding）。
+- **同源事实**：版本准入的 A 是本插件 replica，B 是 DSH evaluator 对同一 manifest/runtime 的同一条规则；`corroborated` 只表示两侧找到同 key，是诊断不是 gate，也不是独立 runtime 崩溃证据。DSH 在激活前拒绝，故不要求独立 runtime fail。真实 runtime 失败（A pass+B fail）现在是 `runtime-failure` red/eligible/autoEligible，不再 yellow。
+### 3.3 根因与签名
 
-## 6. 集成期已修复的缺陷（回归红线，勿回退）
+- 每条 fail/warn finding 带 `causeKey`/`causeId`/`domain`/`observed`/`admissionInput`。`causes[]` 按 key 聚合（`id=key`、`sideA/sideB/corroborated/findingCodes/evidence`）；只有 fail cause 同时有 A fail 与 B observed fail 才 corroborated。
+- 关键 cause key：`engines.dsh:<range>`、`peer:<name>:<range>`、`runtime-api:service:<sorted keys>`、`runtime-api:client-module:<ids>`、`packaging:bundle-patch|bundle-platform|client-*`、`manifest:malformed:<mode>`、`activation:row:<rowId>`、`activation:bundle:<code>`、`admission:exempted`、`packaging:manifest`。
+- B `incompatible-version` 的 requirements 与 A 相同 key 自动关联；`unsupported-platform` 固定映射 `packaging:bundle-platform`；row failed 一律保留自己的 `activation:row:<rowId>` cause，其他 bundle error 均为独立 `activation:bundle:<code>`，不做“任意关联”。不匹配诊断仍可按独立类别报告（如 `runtime-failure` + `api-defect`），不会把 cause 错归给彼此；`corroborated` 仅是诊断字段，不决定 eligibility。
+- **同源事实**：版本范围类的 A 是本插件对 DSH 准入规则的 replica，B 是 DSH 自身的 evaluator；二者是同一 manifest/runtime 输入的两次实现，不是独立运行崩溃证据。Schema 3 不再要求双方同时 fail：`admission-incompatible` 带 DSH 拒绝为 policy-confirmed，纯静态类别只可人工草稿；`runtime-failure` 与静态 `api-defect`/`packaging-defect` 现可进入对应类别（前者可自动，后者 draft-only）。
+- 签名 v2：`v2:` + sha256(canonical JSON `{schema:2,package,version,runtimeLine,causes: sorted unique fail keys or warn fallback}`)，runtimeLine 为 `major.minor.0`。`legacySignature` 保留旧 v1 算法；service 的 dedupe 同时查 v2+v1，成功/uncertain 提交同时写两把 key。
 
-1. `runtime.js versionOf()` 必须同时接受 manifest 对象与裸版本字符串（`runtime.json` 的 `desktopVersion`）。
-2. Host 进程可能**没有** `DSH_PROFILE_DIR` → `profileDirFromContext()` 多路探测（`ctx.baseDir`/`ctx.baseUrl`/`ctx.root.baseDir`/loader/pluginManager 属性/`DSH_HOME+DSH_PROFILE`）；解析失败时 store 退化为内存态而不是乱写盘。
-3. `BundleInfo.source` 是 pnpm spec，**不是目录** → 必须 `resolvePackageDir(name, profileDir)`。
-4. `dsh.client.inject` 只排序激活、可指向 baseline 模块 → **只校验 `dsh.client.external`**，否则全员误报。
-5. 不要依赖 `ctx.registry` 内部结构 → 用 `ctx.get(key)` 判断服务是否存在。
-6. `computeGrade`：red 必须双侧 fail；`warn` 永不升级为 red。
-7. semver：预发布参与匹配；空 range 视为非法（不是通配）。
-8. `draftUrl` 对空 owner/repo 必须返回 null，不得拼出 `https://github.com//r/...`。
-9. `index.js` 只导出具名 `apply/Config/inject`，**不要**再加 default export（避免插件形态歧义）。
+## 4. 催更状态机（preview-first）
 
-## 7. 已知问题与风险（按优先级）
+1. 草稿：`nudge(name,'draft')` → 构建受控 issue（`buildIssue` 以 causes 为主生成 Root causes/证据，全部经 redact 脱敏）→ `draftUrl` → 历史记 `drafted`（不写 signature、不占额度、不触网、可重复生成）；可被已有去重窗口提示但不阻止。
+2. 自动准备：`previewNudge(name,'auto')` → 只读、不写历史、不触网；仅当 report 可催更、`autoNudge && !draftOnly`、Token 已配置、无 dedupe/cap、storage 为健康磁盘、隐私检查通过、能生成草稿时，才生成一次性的 `confirmationToken`（24 字节随机）与 10 分钟 TTL；绑定 name/signature/repo/title/bodyDigest。
+3. `nudge(name,'auto')` **永不直接提交**：未就绪时降级为 `drafted`（同样不占窗）；就绪时返回 `{outcome:'preview_required', preview}`（该 preview 也带新 token），不写历史、不 POST。
+4. 人工确认：UI 调 `confirmNudge(name,'auto',token)`。token 在第一个 await 前同步删除（一次性）；随后重读 settings、Token 状态、storage、report（缓存，若 bundle 已变则 signature 不匹配）、repo、title/bodyDigest、v1+v2 dedupe、每日 cap；用 per repo+name 内存锁串行；锁内再检查 dedupe/cap/storage/settings，并重新读取 Token，才 `fileIssue`。
+5. 结果：201 → `filed`，写历史+v2+v1 signatures，占当日额度；确定性失败（4xx/invalid/unsafe 等）→ `failed`，不占签名/额度，返回草稿退路 `url`/`draftUrl` 与 `issue`；网络错误/超时/5xx → `uncertain`，**写 signatures、占额度、不自动重试**，提示用户去仓库确认；两者都返回 `draftFallback:true` 与 `failure:{outcome,status,uncertain,filingOutcome}`。
+6. Agent 工具 `junpengjia` 的 `nudge` 只走 `service.nudge`（draft 或 PREVIEW ONLY），永不调用 `confirmNudge`/`fileIssue`；`renderPreview` 不打印 token。
 
-### P0 — 需要人工/真实环境验收
+已实现的是**进程内单飞锁**，不是跨进程文件锁/WAL 预留；这一限制必须在验收/上线前告知用户（见 VERIFY §J）。
 
-1. **UI 视觉未确认**：无浏览器控制，只能证明槽位注册 active 与客户端 bundle 已执行。需人工在 `127.0.0.1:51811` 打开 Plugins 检查：badge 颜色/暗色主题、section 的按钮态、Compatibility 标签页空状态与长列表、中英文切换。
-2. **自动提交未对真实 GitHub 跑过**：仅单测覆盖状态码映射。需用一个测试仓库 + PAT 做端到端（创建 issue、重复检测、429 退避）。当前 `autoNudge=false`、`draftOnly=true`，属安全默认。
-3. **PAT 写入未在真实凭据服务上验证**：`setToken` 走 `ctx.credentials`，`credentialRef` 为动态 import + 纯字符串回退。需验证 `describe()` 能读到、重启后仍生效、且不出现在任何日志/状态文件。
-4. **profile 目录解析是启发式**：desktop 上已正确；Web/CLI/自定义 profile 需复测。失败时去重窗口只在内存内有效。
+## 5. Host/Client 0.3.0-rc.4 接线（已在运行实例验证）
 
-### P1 — 产品缺口
+- **Remote marker**：`lib/host/service.js` 在 `JunpengJiaService.prototype` 上写 `'@deepseek-ai/dsh-typert-protocol/remote-methods'`：`{version:1, methods:[{method, invocation:{kind:'direct'}}, ...]}`（10 个方法，单标识符形参）。不使用装饰器 hack。Client 手写 `TYPERT_REMOTE`（10 个 descriptor、strict 输入占位 codec、strict 结果占位 codec）。
+- **Settings**：`saveSettings` 先 `validatePatch`（all-or-nothing），再 `ctx.get('configEditor').edit(entry, current => ({...current, ...clean}))`；`entry` 由 `lib/index.js` 的 `setRowEntry(ctx.fiber.entry)` 或 `locateEntry`（fiber 链上 `options.id==='junpengjia'`）提供。只有 configEditor 不存在时才回退 `ctx.settings.update(this.entryId, clean)`（`entryId` 优先 `entry.id`，其次 `options.id`）。保存后重置 runtime 缓存并 `invalidateAll()`。
+- **Credentials**：`setToken` 严格验证可打印 ASCII/token 长度（≤4096），经 `credentials.set/unset`；`tokenStatus` 优先 `describe(ref)` 读取 `{configured,source,writable,masked}`，回退 `resolve`；任何返回值/历史/issue 都不含明文。`credentialRef` 动态 import 失败时回退 identity 字符串。
+- **profileContext**：`profileDirFromContext` 优先 `ctx.get('profileContext').dir`；`profileNameFromContext` 优先 `.name`；保留 env/baseDir/pluginManager/DSH_HOME fallbacks。
+- **Runtime 版本**：严格 `semver.valid`；顺序 config override → `DSH_INSTALL_DIR` + sibling app-boot → profile resolve → Electron `resources/app.asar/dsh/node_modules/@deepseek-ai/{dsh,dsh-app-boot}`、`app/dsh/...`、旧布局/desktop-runtime.json/runtime.json → env。`runtimeSource` 保持旧枚举，具体 probe 放 `provenance`。
+- **包解析**：`resolveInstalledVersion` 依次注入 resolver(requireFrom)→profile `createRequire`→installation anchors（`DSH_INSTALL_DIR` 父目录 + resources 的 `dsh/node_modules`）。
+- **Client loader**：`window.__ModuleLoader__.load`，id=`dsh-junpeng-jia`，仅 `require('react')`；`exports.inject=['slots','locale','remote']`、`exports.apply`；`apply` 先 `await ctx.remote.$mount(TYPERT_REMOTE)`，再注册 styles/locale/effects/slots；Remote 命名空间通过 `ctx.get('remote.junpengjia')` 动态获取；尝试 `ctx.remote.$on('plugin-manager/changed', ...)` 失效缓存。样式只用 Theme.listTokens 14 个公共别名 token 的白名单（当前实现实际用到 13 个）；不 import Harness UI 包；组件由 ErrorBoundary 包裹。
 
-5. 状态文件无跨进程锁：多 Host 同时写可能丢更新（原子 rename 只防半文件）。
-6. 同一根因重复计数：`activation.bundle-error` 与 `dsh.denied` 常同源（searxng 5 条 fail 中 3 条同源），UI 应聚合展示。
-7. `repoOverrides` 已在 Config/契约里，但 UI 无编辑入口（只能改 patch）。
-8. 未实现「按仓库聚合/更新已有 issue」与「草稿一键复制」（当前只有 URL）。
-9. `checkTimeoutMs` / `maxBundles` 只读且 UI 未展示；`maxIssuesPerDay` 只约束 auto，draft 不计数（设计如此，需在 UI 说明）。
-10. `overview()` 全量串行扫描，插件多时首屏慢；可加并发上限与增量缓存。
+## 6. 验证记录
 
-### P2 — 打磨
+- `node scripts/verify.mjs`：**33 passed / 0 failed / 0 blocked**。
+- `node --test "test/*.test.mjs"`：**1238 tests / 1238 pass / 0 fail / 0 skipped**，Node v24.22.1，12 个文件。
+- 分文件：admission 21、signature 19、runtime 25、inspect 56、semver 670、github 140、store 80、settings 105、render 58、service-contract 38、service.integration 22、client.smoke 4。
+- 集成测试使用 `test/_mocks` 的 Typert/Schemastery 替身，在临时目录中驱动真实 Service + inspect + store + github（fake pluginManager/credentials/configEditor/fetch）：22 个场景覆盖 overview 汇总、recheck、settings 校验、Token 写入/清除、草稿/预览/确认状态机、去重与额度、脱敏、预算超时、类别资格与自动提交门槛（`category_draft_only`）、runtime-failure、disabled+error 与零匹配 row 等。
+- **真实实例验收（DSH 0.3.0-rc.4 Desktop，2026-12-22/23）**：
+  - 启用/热重载返回 `application: applied`；Config `include:junpengjia` 为 `schema`；三个 Client 槽位 active；Agent 工具 `junpengjia` status/check/draft 可用。
+  - 真实 UI 走查 Compatibility tab、badge、详情 section、设置保存/非法值拒绝、Token 写入掩码/清除、草稿面板和 preview-first 自动提交预览。
+  - 实测修复：disabled+`bundle.error` 未计入、草稿响应缺 `repo/repoVia`、长 Issue URL 截断与提示、假 corroboration 启发式、相对路径隐私误报、零匹配 row 假绿、coverage 不当否决等。
+  - schema 3 热重载后：自身 `0.3.0` GREEN/clear；red 2 / yellow 0 / green 4 / unknown 0；`dsh-reasoning-effort`、`dsh-searxng` 均 RED、`admission-incompatible`、`[eligible, auto]`、Blockers none；`nudge(draft)` 返回 DRAFTED（`dsh-reasoning-effort` 链接 5961 字符，带精简提示）；`dsh-zgit` GREEN 且无类别。
+- 详细清单与快照见 `docs/VERIFY.md`。
 
-11. i18n 仅 zh/en，locale key 无完整性 lint。
-12. 图标无暗色变体（宿主默认图同样没有）。
-13. README 已合并为仓库根单一文档（原 plugin/README 内容已并入）。
+## 7. 已知限制与维护边界
 
-## 8. Codex 接手任务清单
+1. **跨进程自动提交安全**：单飞锁仅进程内；无跨进程文件锁/WAL 预留。多 Host/崩溃窗口可能取消不确定结果的安全性；自动提交默认关闭。
+2. **Node 版本**：manifest 要求 `^24.22.3 || >=26.13.1`；按 DSH 同款 Node 运行与 CI。
+3. **状态迁移**：历史 `.junpeng-jia/state.json`（schema 1）迁移已单测；当前状态文件 schema 2，报告缓存按 Report `schemaVersion=3` 校验并丢弃旧报告缓存。
+4. **判定边界**：`admission-incompatible` 的 A/B 是同源 policy confirmation（不证明 runtime crash）；`runtime-failure`、`packaging-defect`、`api-defect` 可按单侧证据进入各自类别（runtime-failure autoEligible；静态类别 draft-only）。第三方插件代码不会被执行：宿主行 active、无 `bundle.error` 且静态探测无发现的纯功能/交互逻辑错误会判 green；入口不可读会让静态 API 探测 unavailable，不猜测 fail。
+5. **隐私**：Issue/preview/history/state 不得含绝对路径、用户名、会话内容或凭据；`redact.js` fail-closed。
+## 8. 安全/隐私红线（回归红线）
 
-**P0**
-- [ ] 人工验收 UI 三项（badge / section / tab），记录截图或明确问题清单。
-- [ ] 用测试仓库 + PAT 跑通 `mode:"auto"`：成功建 issue、重复时 duplicate、401/403/422/429 的可读报错、token 不入日志。
-- [ ] 验证 `setToken` 在真实凭据服务的写入/读取/重启保持。
-- [ ] 在 Web（非 desktop）组合复测 profile 目录与状态落盘。
+- schema 3：confirmed issue category 才可 red；`warn` 不升红；B 不可再算静态清单伪造；`engines.dsh` 存在时 peers 不影响任何状态；unknown 不可显示为兼容。`autoEligible` 只开放 policy-confirmed/runtime-observed 类别；`corroborated` 不再是 gate。
+- `eligibility` 必须用 report.eligible/blockers；不可在 service/UI 自行重新推断 red+repo。
+- 自动提交只能 `confirmNudge` + 有效一次性 token + settings/token/dedupe/cap/storage 检查；Agent 工具永不自动提交；`nudge(auto)` 永不 `fileIssue`。
+- 草稿/预览/重开不占窗不占额度；只有 filed/uncertain 占；uncertain 不自动重试。
+- issue/状态/返回不得含绝对路径、用户名、会话内容、Token；`redact.js` fail-closed。
+- 只读检测：不执行第三方代码，不安装/更新第三方插件；不修改 profile 配置（由 configEditor 写本插件字段）。
+- 不把 `@deepseek-ai/dsh-client-*` 作为运行时 require；Client 单文件零构建。
 
-**P1**
-- [ ] 同源 finding 聚合（activation + dsh.denied 合并为一条主因）。
-- [ ] `repoOverrides` 的 UI 编辑（走 Config `.volatile()` + `settings.update`）。
-- [ ] 状态文件加锁（或退化为「仅单写者 + 读多写少」的显式约束）。
-- [ ] overview 并发上限 + 短 TTL 缓存。
-- [ ] 草稿一键复制 + 打开链接的 UI 动作。
+## 9. 后续回归/隔离环境验收的建议步骤
 
-**P2**
-- [ ] locale key lint 加入 `scripts/verify.mjs`。
-- [ ] 图标暗色变体。
-- [ ] 文档合并。
+真实实例验收已于 2026-12-22 完成。后续回归仍建议在用户许可下优先使用隔离 profile/临时 DSH_HOME；若使用当前实例，先确认没有其它会话依赖：
 
-## 9. 修改守则（不要做）
+1. 用新的隔离 profile 安装本工作区（绝对路径）；观察安装/启用返回 `application: applied`，检查没有 `incompatible-version`。
+2. 只读检查 `Runtime.getVersion()`、`Config.listConfigs {name:'dsh-junpeng-jia'}`、`Tool.listTools`、Client Slots（badge/section/tab） occupants active。
+3. 通过真实 Remote/UI 跑：overview、inspect（真实第三方 bundle）、recheck、settings 保存（configEditor 路径）、token set/clear、草稿、auto preview → confirm（仅在测试仓库/测试 token）。
+4. 真实浏览器检查 badge/section/tab/设置/预览/错误/空态/中英文/浅深色/窄屏；如实记录。
+5. 若出现崩溃，先停止在当前 profile 重试；保存日志并报告，不绕过用户禁令。
 
-- 不要用 shell/pnpm 改 profile；只用 `plugin_manager`。
-- 不要在 `lib/**` 里 import `@deepseek-ai/dsh-client-*`（版本漂移）。
-- 不要执行第三方插件代码做探测（只读清单/入口文本/活服务表）。
-- 不要向 session 追加自定义事件类型。
-- 不要让 Remote 方法出现解构/默认值/rest 形参。
-- 不要把 `warn` 升级为 red，也不要在 `engines.dsh` 存在时再看 peer。
-- 不要把绝对路径、用户名、会话内容写进 issue 正文或状态文件。
+## 10. 主要参考
 
-## 10. 关键决策记录（用户已裁决）
-
-| 议题 | 结论 |
-| --- | --- |
-| 检测深度 | 清单声明 + 运行时符号探测（不执行代码） |
-| 催更通道 | 默认草稿；可开自动（PAT） |
-| 触发策略 | 单侧=黄；双侧 fail=红并提交 |
-| 去重 | 签名 + 30 天窗口（可配） |
-| 交付 | 完整可安装 bundle + 装入 desktop profile |
-| UI 命名 | 完全正式，不出现人名（包名/仓库名保留 `dsh-junpeng-jia`） |
-| 分级补裁决 | red 必须双侧 fail；`warn` 不构成催更证据 |
-
-## 11. 参考索引
-
-- 官方扩展点：`@deepseek-ai/dsh-client-ui-plugin-manager` README（Detail page extension points / Page tabs）
-- 官方准入语义：`@deepseek-ai/dsh-app-boot` README（Profiles）
-- 零构建 Host⇄Client 范本：`C:\Users\Mutou\.dsh\profiles\desktop\node_modules\dsh-sekaisync-connect`
-  （`lib/client.js` 的 TYPERT_REMOTE 与两段式挂载、`lib/deploy-service.js` 的手动 Remote 打标）
-- 本仓库内：`docs/BLUEPRINT.md`、`docs/API-CONTRACT.md`、`docs/VERIFY.md`
+- `docs/API-CONTRACT.md`（Wire 契约）与 `docs/BLUEPRINT.md`（设计/0.3 API 事实）。
+- 本机 DSH 0.3.0-rc.4 安装内 README/源码：`@deepseek-ai/dsh-app-boot`（plugin-compatibility.ts、compatibility-preflight.ts、bundle-platform.ts）、`dsh-plugin-manager`（types.ts、listVersionExemptions）、`dsh-config-editor`（edit(entry, change)）、`dsh-credentials`、`dsh-typert-protocol`（remote-methods marker / TypertRemoteService）、`dsh-client-ui-plugin-manager`（slots 契约）、`dsh-client-modules`、`dsh-api-gateway/src/client`。
+- `lib/host/vendor/semver/VENDOR.md`（vendored 7.8.6 的来源与许可）。

@@ -1,7 +1,7 @@
 {
   "name": "dsh-junpeng-jia",
-  "version": "0.1.0",
-  "description": "Deep compatibility inspection for third-party DSH plugins, with a graded dual-factor verdict and an opt-in GitHub update request (issue) flow.",
+  "version": "0.3.0",
+  "description": "Evidence-based compatibility inspection for third-party DSH plugins, with a graded dual-factor verdict, explainable root causes, and a preview-first GitHub update-request flow.",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
@@ -51,13 +51,13 @@
     "url": "https://github.com/zukunftsholz/dsh-junpeng-jia/issues"
   },
   "engines": {
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0",
-    "node": ">=20"
+    "dsh": "^0.3.0-rc.4",
+    "node": "^24.22.3 || >=26.13.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.0.5",
-    "@deepseek-ai/schemastery": ">=3.18.2 <3.19.0-0",
-    "@deepseek-ai/dsh-typert-protocol": ">=0.2.0-rc.1 <0.3.0-0"
+    "@deepseek-ai/cordis": "~4.2.0",
+    "@deepseek-ai/schemastery": "~3.20.0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.4 <0.4.0-0"
   },
   "license": "MIT"
 }

@@ -178,8 +178,22 @@ await check('package.engines', () => {
   const eng = pkg.engines || {}
   if (typeof eng.dsh !== 'string') fail('engines.dsh is required (DSH admission reads it)')
   if (typeof eng.node !== 'string') fail('engines.node is required')
-  if (!/^>=\s*20/.test(eng.node.trim())) fail(`engines.node must require Node >=20, found ${JSON.stringify(eng.node)}`)
+  if (eng.dsh.trim() !== '^0.3.0-rc.4') fail(`engines.dsh must be "^0.3.0-rc.4", found ${JSON.stringify(eng.dsh)}`)
+  if (eng.node.trim() !== '^24.22.3 || >=26.13.1') fail(`engines.node must mirror DSH 0.3 (^24.22.3 || >=26.13.1), found ${JSON.stringify(eng.node)}`)
   return `dsh=${eng.dsh}, node=${eng.node}`
+})
+
+await check('package.peers', () => {
+  const peers = pkg.peerDependencies || {}
+  const expected = {
+    '@deepseek-ai/cordis': '~4.2.0',
+    '@deepseek-ai/schemastery': '~3.20.0',
+    '@deepseek-ai/dsh-typert-protocol': '>=0.3.0-rc.4 <0.4.0-0',
+  }
+  for (const [name, range] of Object.entries(expected)) {
+    if (peers[name] !== range) fail(`peerDependencies[${JSON.stringify(name)}] must be ${JSON.stringify(range)}, found ${JSON.stringify(peers[name])}`)
+  }
+  return Object.entries(expected).map(([k, v]) => `${k}@${v}`).join(', ')
 })
 
 await check('package.private', () => {
@@ -236,7 +250,7 @@ await check('contract.constants', () => {
 })
 
 await check('contract.remote-methods', () => {
-  const expected = ['overview', 'inspect', 'nudge', 'settings', 'saveSettings', 'setToken', 'history']
+  const expected = ['overview', 'inspect', 'recheck', 'previewNudge', 'nudge', 'confirmNudge', 'settings', 'saveSettings', 'setToken', 'history']
   if (!Array.isArray(C?.REMOTE_METHODS)) fail('contract.REMOTE_METHODS must be an array')
   const actual = C.REMOTE_METHODS
   const missing = expected.filter((m) => !actual.includes(m))
@@ -245,6 +259,20 @@ await check('contract.remote-methods', () => {
   if (extra.length) fail(`contract.REMOTE_METHODS has methods the client does not know: ${extra.join(', ')}`)
   if (new Set(actual).size !== actual.length) fail('contract.REMOTE_METHODS contains duplicates')
   return actual.join(', ')
+})
+
+await check('contract.remote-parameters', () => {
+  if (!C?.REMOTE_PARAMETERS || typeof C.REMOTE_PARAMETERS !== 'object') fail('contract.REMOTE_PARAMETERS is missing')
+  const keys = Object.keys(C.REMOTE_PARAMETERS)
+  const missing = C.REMOTE_METHODS.filter((m) => !keys.includes(m))
+  const extra = keys.filter((m) => !C.REMOTE_METHODS.includes(m))
+  if (missing.length || extra.length) fail(`REMOTE_PARAMETERS keys mismatch: missing [${missing.join(', ')}], extra [${extra.join(', ')}]`)
+  for (const [method, params] of Object.entries(C.REMOTE_PARAMETERS)) {
+    if (!Array.isArray(params) || params.some((p) => !/^[A-Za-z_$][\w$]*$/.test(p))) {
+      fail(`REMOTE_PARAMETERS.${method} must be simple identifiers`)
+    }
+  }
+  return `${keys.length} methods, ${Object.values(C.REMOTE_PARAMETERS).reduce((n, p) => n + p.length, 0)} parameters`
 })
 
 await check('contract.codes-and-layers', () => {
@@ -286,15 +314,20 @@ await check('sources.present', () => {
     'lib/contract.js',
     'lib/host/runtime.js',
     'lib/host/semver.js',
+    'lib/host/admission.js',
+    'lib/host/signature.js',
     'lib/host/inspect.js',
     'lib/host/github.js',
+    'lib/host/redact.js',
     'lib/host/store.js',
     'lib/host/service.js',
+    'lib/host/settings.js',
+    'lib/host/render.js',
   ]) {
     if (!exists(join(PLUGIN, file))) missing.push(file)
   }
   if (missing.length) blocked(`not on disk yet: ${missing.join(', ')}`)
-  return 'all 10 source files present'
+  return 'all source files present'
 })
 
 await check('sources.node-check', () => {
@@ -343,6 +376,11 @@ await check('host.service-implements-remote-methods', () => {
   const missing = (C?.REMOTE_METHODS || []).filter((method) => !new RegExp(`\\b${method}\\b`).test(text))
   if (missing.length) fail(`lib/host/service.js never mentions: ${missing.join(', ')}`)
   if (!/TypertRemoteService/.test(text)) fail('lib/host/service.js must use TypertRemoteService')
+  if (!text.includes('@deepseek-ai/dsh-typert-protocol/remote-methods')) {
+    fail('lib/host/service.js must write the stable remote-methods prototype marker')
+  }
+  if (/\bregisterRemoteMethods\b/.test(text)) fail('lib/host/service.js must not use the old decorator-hack registerRemoteMethods')
+  if (!/\bconfigEditor\b/.test(text)) fail('lib/host/service.js must save through configEditor')
   return `${C.REMOTE_METHODS.length} methods referenced`
 })
 
@@ -351,7 +389,97 @@ await check('host.index-registers-tool-and-service', () => {
   const text = readTextOrBlocked(indexPath, 'host-engine')
   if (!/\bjunpengjia\b/.test(text)) fail('lib/index.js must reference the namespace/service key "junpengjia"')
   if (!/apply\s*\(/.test(text)) fail('lib/index.js must export an apply(ctx, config) entry point')
-  return 'apply() present, namespace referenced'
+  if (!/ctx\.tools\.register/.test(text)) fail('lib/index.js must register the junpengjia tool')
+  if (!/ctx\.plugin\(\s*Service\b/.test(text)) fail('lib/index.js must mount the service directly (ctx.plugin(Service, config))')
+  if (/\bexport\s+default\b/.test(text)) fail('lib/index.js must use named exports only (no default export)')
+  return 'apply() present, service mounted directly, tool registered'
+})
+
+await check('host.vendored-semver', () => {
+  const vendorDir = join(LIB, 'host', 'vendor', 'semver')
+  const manifest = readJson(join(vendorDir, 'package.json'))
+  if (manifest.name !== 'semver') fail(`vendored package must be semver, found ${JSON.stringify(manifest.name)}`)
+  if (manifest.version !== '7.8.6') fail(`vendored semver must be 7.8.6 (the DSH app-boot oracle), found ${JSON.stringify(manifest.version)}`)
+  if (!exists(join(vendorDir, 'LICENSE'))) fail('vendored semver must retain its LICENSE')
+  const wrapper = readTextOrBlocked(join(LIB, 'host', 'semver.js'), 'semver')
+  if (!/vendor\/semver/.test(wrapper)) fail('lib/host/semver.js must import the vendored semver implementation')
+  return `semver@${manifest.version} vendored with LICENSE`
+})
+
+await check('client.theme-tokens', () => {
+  const text = readTextOrBlocked(join(LIB, 'client.js'), 'client-ui')
+  const css = extractClientCss(text)
+  if (css === null) fail('could not locate the `const CSS = ` template literal in lib/client.js')
+  const allowed = new Set([
+    '--dsw-alias-bg-base',
+    '--dsw-alias-bg-layer-1',
+    '--dsw-alias-bg-layer-2',
+    '--dsw-alias-bg-overlay',
+    '--dsw-alias-border-l1',
+    '--dsw-alias-border-l2',
+    '--dsw-alias-brand-primary',
+    '--dsw-alias-label-primary',
+    '--dsw-alias-label-secondary',
+    '--dsw-alias-state-error-primary',
+    '--dsw-alias-state-idle-primary',
+    '--dsw-alias-state-success-primary',
+    '--dsw-alias-state-warn-primary',
+    '--dsw-alias-specific-sidebar-fill',
+  ])
+  const tokens = [...new Set([...css.matchAll(/var\((--dsw-[A-Za-z0-9-]+)/g)].map((m) => m[1]))]
+  const outside = tokens.filter((token) => !allowed.has(token) && !/^--dsw-(?:radius|font)-/.test(token))
+  if (outside.length) fail(`client CSS uses tokens outside the Theme 14-token policy: ${outside.join(', ')}`)
+  const withoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '')
+  const literalColor = /#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(/.exec(withoutComments)
+  if (literalColor) fail(`client CSS contains a hard-coded color near: ${JSON.stringify(withoutComments.slice(Math.max(0, literalColor.index - 40), literalColor.index + 60))}`)
+  if (!/:focus-visible/.test(css)) fail('client CSS must define a visible :focus-visible style')
+  if (!/prefers-reduced-motion/.test(css)) fail('client CSS must respect prefers-reduced-motion')
+  if (!/@media\s*\(\s*max-width\s*:\s*\d+px\s*\)/.test(css)) fail('client CSS must include a narrow-width responsive rule')
+  return `${tokens.length} tokens, all allowed; focus-visible/reduced-motion/responsive present`
+})
+
+await check('client.dictionaries-parity', () => {
+  const text = readTextOrBlocked(join(LIB, 'client.js'), 'client-ui')
+  const zh = extractClientDictionary(text, 'ZH')
+  const en = extractClientDictionary(text, 'EN')
+  if (!zh || !en) fail('could not parse the ZH/EN dictionaries from lib/client.js (expected `const ZH = { ... }` / `const EN = { ... }` literals)')
+  const flatten = (obj, prefix = '') =>
+    Object.entries(obj).flatMap(([key, value]) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? flatten(value, `${prefix}${key}.`)
+        : [prefix + key])
+  const zk = flatten(zh).sort()
+  const ek = flatten(en).sort()
+  const missingInZh = ek.filter((k) => !zk.includes(k))
+  const missingInEn = zk.filter((k) => !ek.includes(k))
+  if (missingInZh.length) fail(`ZH dictionary is missing keys: ${missingInZh.join(', ')}`)
+  if (missingInEn.length) fail(`EN dictionary is missing keys: ${missingInEn.join(', ')}`)
+  const empty = []
+  for (const [lang, dict] of [['ZH', zh], ['EN', en]]) {
+    for (const [key, value] of Object.entries(dict)) {
+      if (typeof value === 'string' && !value.trim()) empty.push(`${lang}:${key}`)
+    }
+  }
+  if (empty.length) fail(`dictionary values must be non-empty strings: ${empty.join(', ')}`)
+  const required = ['tabTitle', 'sectionTitle', 'settingsTitle', 'blocker_not_red', 'verdict_clear', 'grade_green', 'grade_red', 'grade_unknown']
+  const absent = required.filter((key) => !(key in zh) || !(key in en))
+  if (absent.length) fail(`client dictionaries lack required v2 keys: ${absent.join(', ')}`)
+  return `${zk.length} keys in both client dictionaries`
+})
+
+await check('client.accessibility', () => {
+  const text = readTextOrBlocked(join(LIB, 'client.js'), 'client-ui')
+  const markers = [
+    ['aria-label', /aria-label/],
+    ['aria-live/status/alert', /role:\s*['"](?:status|alert)['"]/],
+    ['progressbar', /role:\s*['"]progressbar['"]/],
+    ['aria-pressed', /aria-pressed/],
+    ['aria-busy', /aria-busy/],
+    ['aria-labelledby', /aria-labelledby/],
+  ]
+  const missing = markers.filter(([, re]) => !re.test(text)).map(([name]) => name)
+  if (missing.length) fail(`client accessibility markers missing: ${missing.join(', ')}`)
+  return `${markers.length} accessibility patterns present`
 })
 
 // ---------------------------------------------------------------------------
@@ -584,6 +712,40 @@ function scanKeys(body) {
 
 function dedupe(list) {
   return [...new Set(list)]
+}
+
+/** Extract the template-literal body assigned to `const CSS = ...`. */
+function extractClientCss(text) {
+  const anchor = /const\s+CSS\s*=\s*`/.exec(text)
+  if (!anchor) return null
+  const start = anchor.index + anchor[0].length
+  let escaped = false
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]
+    if (escaped) { escaped = false; continue }
+    if (ch === '\\') { escaped = true; continue }
+    if (ch === '`') return text.slice(start, i)
+  }
+  return null
+}
+
+/**
+ * Evaluate one static dictionary object literal (`const ZH = { ... }`).
+ * The client bundle is ours and this gate only reads literal string maps; no
+ * browser DOM or module loader is executed.
+ */
+function extractClientDictionary(text, name) {
+  const anchor = new RegExp(`const\\s+${name}\\s*=\\s*\\{`).exec(text)
+  if (!anchor) return null
+  const open = anchor.index + anchor[0].lastIndexOf('{')
+  const body = balancedObject(text, open)
+  if (body === null) return null
+  try {
+    const value = new Function(`return ({${body}})`)()
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null
+  } catch {
+    return null
+  }
 }
 
 /** Slice a brace-balanced object literal starting at `start` (which is '{'). */

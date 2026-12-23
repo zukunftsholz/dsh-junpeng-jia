@@ -5,3 +5,6 @@ node_modules/
 Thumbs.db
 
 dist/
+
+# Internal working notes and audit exports (not public release material).
+docs/research/

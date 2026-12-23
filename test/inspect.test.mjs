@@ -1,883 +1,820 @@
-// Inspection engine: dual-factor grading, dedupe signatures, repo resolution.
-//
-// Verified against docs/API-CONTRACT.md ("Grading") and the admission rule DSH
-// itself applies (@deepseek-ai/dsh-app-boot README):
-//   - a manifest that declares `engines.dsh` is decided by that range ALONE,
-//     peerDependencies are ignored;
-//   - otherwise every peer range on `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*`
-//     must match;
-//   - prereleases participate in range matching;
-//   - an empty or invalid `engines.dsh` counts as incompatible;
-//   - exemptions live in the profile's compatibility.json.
-//
-// Canonical run: node --test "test/*.test.mjs"
-
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { hostModule, moduleSuite, expectExports } from './_helpers.mjs'
+import path from 'node:path'
 
-const inspectMod = await hostModule('inspect')
-const githubMod = await hostModule('github')
-const storeMod = await hostModule('store')
+import {
+  LAYER_IDS,
+  computeGrade,
+  dedupeSignature,
+  extractInjectDeclaration,
+  extractInjectSymbols,
+  inspectBundle,
+  inspectBundleSync,
+  missingSymbols,
+  readEntrySource,
+  readManifest,
+  resolvePeers,
+  sideVerdict,
+} from '../lib/host/inspect.js'
+import { legacySignatureOf } from '../lib/host/signature.js'
 
-const inspect = moduleSuite(inspectMod, 'lib/host/inspect.js')
-const github = moduleSuite(githubMod, 'lib/host/github.js')
-const store = moduleSuite(storeMod, 'lib/host/store.js')
+const RT = '0.3.0-rc.2'
 
-const RUNTIME = '0.2.1-rc.2'
-const RUNTIME_RANGE = '>=0.2.0-rc.1 <0.3.0-0'
-
-if (inspectMod.ok) {
-  await test('lib/host/inspect.js exports the locked surface', async (t) => {
-    await expectExports(t, inspectMod, 'lib/host/inspect.js', [
-      'inspectBundle',
-      'inspectBundleSync',
-      'extractInjectSymbols',
-      'missingSymbols',
-      'computeGrade',
-      'dedupeSignature',
-    ])
-  })
-}
-
-if (githubMod.ok) {
-  await test('lib/host/github.js exports the locked surface', async (t) => {
-    await expectExports(t, githubMod, 'lib/host/github.js', [
-      'resolveRepo',
-      'parseGithubRepo',
-      'buildIssue',
-      'draftUrl',
-      'fileIssue',
-      'scrubText',
-    ])
-  })
-}
-
-// ---------------------------------------------------------------------------
-// fixtures
-// ---------------------------------------------------------------------------
-
-/** A manifest that is fully compatible with the running runtime. */
-function goodManifest(overrides = {}) {
-  return {
-    name: 'dsh-fake-good',
-    version: '1.2.3',
-    description: 'fixture plugin',
-    engines: { dsh: RUNTIME_RANGE, node: '>=20' },
-    peerDependencies: { '@deepseek-ai/dsh-typert-protocol': RUNTIME_RANGE },
-    dsh: {
-      bundle: { patch: './cordis.patch.yml' },
-      client: { platform: 'web', inject: ['@deepseek-ai/dsh-client-locale'] },
-    },
-    repository: { type: 'git', url: 'git+https://github.com/example/dsh-fake-good.git' },
-    ...overrides,
+function manifest(extra = {}, omitEngines = false) {
+  const base = {
+    name: 'demo-plugin',
+    version: '1.0.0',
+    main: 'index.js',
+    repository: { type: 'git', url: 'git+https://github.com/acme/demo-plugin.git' },
+    engines: { dsh: '^0.3.0-rc.2' },
   }
+  if (omitEngines) delete base.engines
+  return { ...base, ...extra }
 }
 
-/**
- * Peer resolution facts: what each declared peer resolves to in this runtime.
- * Without this map the resolution layer is 'skip' (not probed), which is why
- * the fixture supplies it — production inspects against real resolutions.
- */
-function goodResolves(overrides = {}) {
-  return new Map([
-    ['@deepseek-ai/dsh-typert-protocol', { version: RUNTIME, source: 'resolve' }],
-    ...Object.entries(overrides),
-  ])
-}
-
-/** Input for the pure/sync inspector. `dir` is omitted: the symbols layer then
- *  reports `skip` instead of scanning a nonexistent entry file. */
-function input({ manifest = goodManifest(), runtime = { version: RUNTIME, source: 'env' }, ...rest } = {}) {
-  const fixture = {
-    pkg: { name: manifest.name, version: manifest.version, manifest },
-    runtime,
-    repo: 'example/dsh-fake-good',
-    resolves: goodResolves(),
-    serviceKeys: [],
-    clientGraph: ['@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-slots'],
-    now: 1_700_000_000_000,
+function input(overrides = {}) {
+  const hasManifest = Object.prototype.hasOwnProperty.call(overrides, 'manifest')
+  const m = hasManifest ? overrides.manifest : manifest()
+  const { dir, ...rest } = overrides
+  delete rest.manifest
+  return {
+    pkg: { name: m && m.name, version: m && m.version, manifest: m, ...(dir ? { dir } : {}) },
+    runtime: { version: RT, source: 'env' },
+    admission: { observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }] },
+    injectSymbols: ['tools'],
+    hasService: (key) => key === 'tools',
+    resolves: new Map(),
+    repo: { owner: 'acme', repo: 'demo-plugin', via: 'manifest' },
+    budgetMs: 5000,
     ...rest,
   }
-  // A caller that overrides `resolves` explicitly (including to null) wins.
-  if ('resolves' in rest) fixture.resolves = rest.resolves
-  return fixture
 }
 
-const side = (status, ...reasons) => ({ status, reasons })
+function failingAdmission(m, range) {
+  return {
+    observed: true,
+    enabled: true,
+    rows: [],
+    bundleError: {
+      code: 'incompatible-version',
+      incompatible: [{ name: m.name, version: m.version, runtimeVersion: RT, requirements: { 'engines.dsh': range } }],
+    },
+  }
+}
 
-// ---------------------------------------------------------------------------
-// computeGrade — the pure grading table
-// ---------------------------------------------------------------------------
-inspect.it('computeGrade: pass + pass => green', () => {
-  assert.equal(inspect.ns.computeGrade(side('pass'), side('pass'), RUNTIME), 'green')
+function tmp(t) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'junpengjia-inspect-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+
+// ── pure grading table ──────────────────────────────────────────────────────
+
+test('computeGrade: a confirmed issue category is red regardless of which side found it', () => {
+  const confirmed = [{ id: 'runtime-failure', draftEligible: true, coverageComplete: true }]
+  assert.equal(computeGrade({ status: 'pass' }, { status: 'fail' }, RT, confirmed), 'red')
+  assert.equal(computeGrade({ status: 'fail' }, { status: 'pass' }, RT, confirmed), 'red')
+  assert.equal(computeGrade({ status: 'pass' }, { status: 'pass' }, RT, confirmed), 'red')
+  // No confirmed category: unclassified fail/warn remains yellow, never red.
+  assert.equal(computeGrade({ status: 'fail' }, { status: 'fail' }, RT, []), 'yellow')
+  assert.equal(computeGrade({ status: 'fail' }, { status: 'pass' }, RT), 'yellow')
+  assert.equal(computeGrade({ status: 'pass' }, { status: 'fail' }, RT), 'yellow')
+  assert.equal(computeGrade({ status: 'warn' }, { status: 'pass' }, RT), 'yellow')
+  assert.equal(computeGrade({ status: 'unknown' }, { status: 'pass' }, RT), 'unknown')
+  assert.equal(computeGrade({ status: 'pass' }, { status: 'unknown' }, RT), 'unknown')
+  assert.equal(computeGrade(undefined, undefined, RT), 'green')
+  assert.equal(computeGrade({ status: 'pass' }, { status: 'pass' }, 'not-a-version', confirmed), 'unknown')
+  assert.equal(computeGrade({ status: 'pass' }, { status: 'pass' }, '0.3'), 'unknown')
+  assert.equal(computeGrade({ status: 'fail' }, { status: 'fail' }, '   ', confirmed), 'unknown')
 })
 
-inspect.it('computeGrade: fail + pass => yellow (plugin side alone)', () => {
-  assert.equal(inspect.ns.computeGrade(side('fail'), side('pass'), RUNTIME), 'yellow')
+test('sideVerdict and LAYER_IDS keep their public shapes', () => {
+  assert.deepEqual(sideVerdict('fail', ['a', 'b']), { status: 'fail', reasons: ['a', 'b'] })
+  assert.deepEqual(sideVerdict(undefined, null), { status: 'pass', reasons: [] })
+  assert.deepEqual(LAYER_IDS, ['manifest', 'resolution', 'symbols', 'activation'])
 })
 
-inspect.it('computeGrade: warn + pass => yellow (warn counts on the plugin side)', () => {
-  assert.equal(inspect.ns.computeGrade(side('warn'), side('pass'), RUNTIME), 'yellow')
+// ── inject scanner / helpers ────────────────────────────────────────────────
+
+test('extractInjectDeclaration parses array declarations and ignores comments', () => {
+  const src = "// export const inject = ['fake']\n/* export const inject = ['fake2'] */\nexport const inject = ['tools', \"slots\", 'tools']\n"
+  assert.deepEqual(extractInjectDeclaration(src), { declared: true, required: ['tools', 'slots'], optional: [] })
+  assert.deepEqual(extractInjectSymbols(src), ['tools', 'slots'])
 })
 
-inspect.it('computeGrade: pass + fail => yellow (runtime side alone)', () => {
-  assert.equal(inspect.ns.computeGrade(side('pass'), side('fail'), RUNTIME), 'yellow')
+test('extractInjectDeclaration parses object required/optional declarations', () => {
+  const src = "export let inject = { optional: ['ui'], required: ['tools', 'settings'] }"
+  assert.deepEqual(extractInjectDeclaration(src), { declared: true, required: ['tools', 'settings'], optional: ['ui'] })
 })
 
-inspect.it('computeGrade: pass + warn => yellow', () => {
-  assert.equal(inspect.ns.computeGrade(side('pass'), side('warn'), RUNTIME), 'yellow')
-})
-
-inspect.it('computeGrade: fail + fail => red (both sides)', () => {
-  assert.equal(inspect.ns.computeGrade(side('fail'), side('fail'), RUNTIME), 'red')
-})
-
-inspect.it('computeGrade: only exact fail+fail is red; a warn never promotes to red', () => {
-  const cases = [
-    ['warn', 'fail', 'yellow'],
-    ['fail', 'warn', 'yellow'],
-    ['warn', 'warn', 'yellow'],
-    ['warn', 'pass', 'yellow'],
-    ['pass', 'warn', 'yellow'],
-    ['fail', 'pass', 'yellow'],
-    ['pass', 'fail', 'yellow'],
-    ['fail', 'fail', 'red'],
-    ['pass', 'pass', 'green'],
-  ]
-  for (const [a, b, expected] of cases) {
-    assert.equal(inspect.ns.computeGrade(side(a), side(b), RUNTIME), expected, `A=${a} B=${b}`)
+test('extractInjectDeclaration returns not-declared for absent/unsupported forms', () => {
+  for (const src of ['', 'export const other = 1', 'const inject = ["tools"]', 'export const inject = makeInject()']) {
+    assert.deepEqual(extractInjectDeclaration(src), { declared: false, required: [], optional: [] })
+    assert.equal(extractInjectSymbols(src), null)
   }
 })
 
-inspect.it('computeGrade: unknown runtime => unknown regardless of the factors', () => {
-  for (const [a, b] of [
-    ['pass', 'pass'],
-    ['fail', 'pass'],
-    ['pass', 'fail'],
-    ['fail', 'fail'],
-    ['warn', 'warn'],
+test('missingSymbols handles arrays, Sets and Maps', () => {
+  assert.deepEqual(missingSymbols(['a', 'b', 'c'], ['a', 'c']), ['b'])
+  assert.deepEqual(missingSymbols(['a', 'b'], new Set(['a'])), ['b'])
+  assert.deepEqual(missingSymbols(['a', 'b'], new Map([['a', 1]])), ['b'])
+  assert.deepEqual(missingSymbols(['a'], null), ['a'])
+})
+
+// ── green / yellow / red / unknown ──────────────────────────────────────────
+
+test('a healthy observed bundle is green with no blockers other than not_red', () => {
+  const r = inspectBundleSync(input())
+  assert.equal(r.grade, 'green')
+  assert.equal(r.verdictReason, 'clear')
+  assert.equal(r.eligible, false)
+  assert.deepEqual(r.blockers, ['not_red'])
+  assert.equal(r.factorA.status, 'pass')
+  assert.equal(r.factorB.status, 'pass')
+  assert.equal(r.factorB.observed, true)
+  assert.equal(r.coverage.complete, true)
+  assert.equal(r.repo, 'acme/demo-plugin')
+  assert.equal(r.repoVia, 'manifest')
+  assert.deepEqual(r.requirements, {})
+  assert.equal(r.schemaVersion, 3)
+  assert.equal(r.autoEligible, false)
+  assert.equal(r.issueCategory, null)
+  assert.deepEqual(r.issueCategories, [])
+  assert.ok(r.findings.every((f) => typeof f.id === 'string' && f.id && typeof f.causeKey === 'string'))
+})
+
+test('an unsatisfied engines.dsh with an observed refusal is a corroborated eligible red', () => {
+  const m = manifest({ engines: { dsh: '>=0.2.0-rc.1 <0.3.0-0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '>=0.2.0-rc.1 <0.3.0-0') }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'admission-incompatible')
+  assert.equal(r.issueCategory, 'admission-incompatible')
+  assert.equal(r.autoEligible, true)
+  assert.equal(r.issueCategories[0].policyConfirmed, true)
+  assert.equal(r.eligible, true)
+  assert.deepEqual(r.blockers, [])
+  assert.equal(r.factorA.status, 'fail')
+  assert.equal(r.factorB.status, 'fail')
+  assert.equal(r.requirements['engines.dsh'], '>=0.2.0-rc.1 <0.3.0-0')
+  const cause = r.causes.find((c) => c.key === 'engines.dsh:>=0.2.0-rc.1 <0.3.0-0')
+  assert.ok(cause)
+  assert.equal(cause.corroborated, true)
+  assert.equal(cause.sideA, true)
+  assert.equal(cause.sideB, true)
+  assert.equal(r.primaryCause.key, cause.key)
+  assert.equal(cause.evidence.length, 2)
+  assert.deepEqual(cause.evidence.map((e) => e.side).sort(), ['A', 'B'])
+})
+
+test('the same refusal without a repository is red but not eligible', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0'), repo: null }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.eligible, false)
+  assert.deepEqual(r.blockers, ['repo_missing'])
+  assert.ok(r.findings.some((f) => f.code === 'repo.missing'))
+})
+
+test('runtime override blocks eligibility even for a corroborated red', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0'), runtime: { version: RT, source: 'config' } }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.runtimeOverrideActive, true)
+  assert.equal(r.eligible, false)
+  assert.deepEqual(r.blockers, ['runtime_override'])
+})
+
+test('static manifest failure without a DSH refusal is a draft-only admission category', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: { observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }] } }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'admission-incompatible')
+  assert.equal(r.issueCategory, 'admission-incompatible')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, false)
+  assert.equal(r.issueCategories[0].policyConfirmed, false)
+  assert.equal(r.issueCategories[0].confidence, 'static')
+  assert.deepEqual(r.factorB.status, 'pass')
+  assert.deepEqual(r.blockers, [])
+  assert.equal(r.causes.some((c) => c.corroborated), false)
+})
+
+test('unobserved/disabled runtime is unknown (not pass, not fail)', () => {
+  const r = inspectBundleSync(input({ admission: { observed: false, enabled: false, rows: [] } }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'unobserved')
+  assert.equal(r.factorA.status, 'pass')
+  assert.equal(r.factorB.status, 'unknown')
+  assert.equal(r.factorB.observed, false)
+  assert.equal(r.coverage.complete, true)
+  assert.deepEqual(r.blockers, ['not_red', 'unobserved_runtime'])
+  assert.ok(r.findings.some((f) => f.code === 'dsh.unobserved' && f.severity === 'info'))
+})
+
+test('a disabled bundle with a static manifest failure is still a draft-only admission category', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: { observed: false, enabled: false, rows: [] } }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'admission-incompatible')
+  assert.equal(r.factorB.status, 'unknown')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, false)
+  assert.deepEqual(r.blockers, [])
+})
+
+test('observed row failure without any plugin-side failure is a confirmed runtime-failure category', () => {
+  const r = inspectBundleSync(input({ admission: { observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'failed', enabled: true }] } }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'runtime-failure')
+  assert.equal(r.issueCategory, 'runtime-failure')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, true)
+  assert.deepEqual(r.blockers, [])
+  assert.equal(r.factorA.status, 'pass')
+  assert.equal(r.factorB.status, 'fail')
+  assert.ok(r.findings.some((f) => f.code === 'activation.row-failed' && f.observed === true))
+  const cause = r.causes.find((c) => c.key === 'activation:row:main')
+  assert.ok(cause)
+  assert.equal(cause.corroborated, false)
+  assert.equal(r.issueCategories[0].runtimeObserved, true)
+})
+
+test('a static packaging defect is a confirmed draft-only packaging category', () => {
+  const m = manifest({ dsh: { client: { platform: 'node' } }, exports: { './client': './client.js' } })
+  const r = inspectBundleSync(input({ manifest: m }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'packaging-defect')
+  assert.equal(r.issueCategory, 'packaging-defect')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, false)
+  assert.equal(r.issueCategories[0].confidence, 'static')
+  assert.equal(r.factorA.status, 'fail')
+  assert.equal(r.factorB.status, 'pass')
+})
+
+test('a management bundle.error without any static failure is a confirmed runtime-failure category', () => {
+  const r = inspectBundleSync(input({
+    admission: { observed: true, enabled: true, rows: [], bundleError: { code: 'operation-error', diagnostic: 'activation threw' } },
+  }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'runtime-failure')
+  assert.equal(r.issueCategory, 'runtime-failure')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, true)
+  assert.equal(r.factorA.status, 'pass')
+  assert.equal(r.factorB.status, 'fail')
+})
+
+test('a missing service and failed loader rows stay separate causes and independent issue categories', () => {
+  const r = inspectBundleSync(input({
+    injectSymbols: ['tools', 'missingService'],
+    hasService: (key) => key === 'tools',
+    admission: { observed: true, enabled: true, rows: [
+      { rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'failed', enabled: true },
+      { rowId: 'second', moduleName: 'demo-plugin', fiberPhase: 'failed', enabled: true },
+    ] },
+  }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'multiple-issues')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, true)
+  assert.deepEqual(r.blockers, [])
+  assert.deepEqual(r.issueCategories.map((c) => c.id).sort(), ['api-defect', 'runtime-failure'])
+  assert.equal(r.issueCategory, 'runtime-failure')
+  const api = r.causes.find((c) => c.key === 'runtime-api:service:missingService')
+  assert.ok(api)
+  assert.equal(api.corroborated, false)
+  assert.equal(api.evidence.length, 1)
+  assert.equal(r.causes.filter((c) => c.severity === 'fail' && c.corroborated).length, 0)
+  assert.equal(r.causes.filter((c) => c.key.startsWith('activation:row:')).length, 2)
+})
+
+test('warnings alone produce yellow and never red', () => {
+  const r = inspectBundleSync(input({ admission: { observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }], readOnlyReason: 'unaddressable' } }))
+  assert.equal(r.grade, 'yellow')
+  assert.equal(r.verdictReason, 'warnings')
+  assert.equal(r.factorB.status, 'warn')
+  assert.equal(r.eligible, false)
+  assert.ok(r.findings.some((f) => f.code === 'activation.unaddressable' && f.severity === 'warn'))
+})
+
+test('an active exemption is a warning and blocks eligibility', () => {
+  const m = manifest({ engines: { dsh: '^0.4.0' } })
+  const r = inspectBundleSync(input({
+    manifest: m,
+    admission: {
+      observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }],
+      exempted: { 'demo-plugin@1.0.0': [RT] },
+    },
+  }))
+  assert.equal(r.factorA.status, 'fail')
+  assert.equal(r.factorB.status, 'warn')
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'admission-incompatible')
+  assert.equal(r.eligible, false)
+  assert.ok(r.blockers.includes('exempted'))
+  assert.ok(r.findings.some((f) => f.code === 'dsh.exempted' && f.severity === 'warn'))
+})
+
+test('unknown runtime version yields grade unknown with runtime-unknown reason', () => {
+  const r = inspectBundleSync(input({ runtime: { version: '', source: 'unknown' } }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'runtime-unknown')
+  assert.equal(r.eligible, false)
+  assert.ok(r.findings.some((f) => f.code === 'dsh.runtime-unknown' && f.severity === 'info'))
+})
+
+test('a non-empty but invalid runtime string is also unknown, never green', () => {
+  const r = inspectBundleSync(input({ runtime: { version: 'not-a-version', source: 'resolve' } }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'runtime-unknown')
+  assert.equal(r.eligible, false)
+  assert.notEqual(r.grade, 'green')
+  assert.ok(r.findings.some((f) => f.code === 'dsh.runtime-unknown' && f.severity === 'info'))
+})
+
+// ── admission-aware manifest behaviour ─────────────────────────────────────
+
+test('with engines.dsh present, peer mismatches stay informational and the bundle remains green', () => {
+  const m = manifest({ engines: { dsh: '^0.3.0-rc.2' }, peerDependencies: { '@deepseek-ai/dsh-web': '^0.1.0', react: '^18.0.0' } })
+  const r = inspectBundleSync(input({ manifest: m, resolves: new Map([['@deepseek-ai/dsh-web', { version: '0.3.0-rc.2', source: 'installation' }], ['react', { version: '19.0.0', source: 'profile' }]]) }))
+  assert.equal(r.grade, 'green')
+  assert.equal(r.factorA.status, 'pass')
+  const peerFindings = r.findings.filter((f) => f.code === 'manifest.peer-unsatisfied')
+  assert.ok(peerFindings.length >= 2)
+  assert.ok(peerFindings.every((f) => f.severity === 'info' && f.admissionInput === false))
+})
+
+test('peers-only manifests are admitted by workspace: shorthands and refused by other workspace ranges', () => {
+  const m = manifest({ peerDependencies: { '@deepseek-ai/dsh-web': 'workspace:*' } }, true)
+  const ok = inspectBundleSync(input({ manifest: m, resolves: new Map([['@deepseek-ai/dsh-web', { version: RT, source: 'installation' }]]) }))
+  assert.equal(ok.grade, 'green')
+
+  const badManifest = manifest({ peerDependencies: { '@deepseek-ai/dsh-web': 'workspace:>=0.4.0' } }, true)
+  const bad = inspectBundleSync(input({
+    manifest: badManifest,
+    resolves: new Map([['@deepseek-ai/dsh-web', { version: RT, source: 'installation' }]]),
+    admission: failingAdmission(badManifest, 'workspace:>=0.4.0'),
+  }))
+  assert.equal(bad.grade, 'red')
+  const cause = bad.causes.find((c) => c.key === 'peer:@deepseek-ai/dsh-web:workspace:>=0.4.0')
+  assert.ok(cause)
+  assert.equal(cause.corroborated, true)
+})
+
+test('a peers-only unsatisfied range produces corroborated red when DSH refused it', () => {
+  const m = manifest({ peerDependencies: { '@deepseek-ai/dsh-web': '^0.2.0' } }, true)
+  const admission = {
+    observed: true, enabled: true, rows: [],
+    bundleError: { code: 'incompatible-version', incompatible: [{ name: m.name, version: m.version, runtimeVersion: RT, requirements: { '@deepseek-ai/dsh-web': '^0.2.0' } }] },
+  }
+  const r = inspectBundleSync(input({ manifest: m, resolves: new Map([['@deepseek-ai/dsh-web', { version: RT, source: 'installation' }]]), admission }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.eligible, true)
+  assert.ok(r.causes.some((c) => c.key === 'peer:@deepseek-ai/dsh-web:^0.2.0' && c.corroborated))
+})
+
+test('malformed engines / engines.dsh / peers are fatal manifest findings', () => {
+  for (const m of [
+    manifest({ engines: 'bad' }),
+    manifest({ engines: [] }),
+    manifest({ engines: { dsh: 42 } }),
+    manifest({ engines: { dsh: '' } }),
+    manifest({ peerDependencies: 'bad' }, true),
+    manifest({ peerDependencies: { react: 42 } }, true),
   ]) {
-    for (const empty of ['', null, undefined]) {
-      assert.equal(
-        inspect.ns.computeGrade(side(a), side(b), empty),
-        'unknown',
-        `runtimeVersion=${JSON.stringify(empty)} with A=${a} B=${b}`,
-      )
-    }
+    const r = inspectBundleSync(input({ manifest: m }))
+    assert.equal(r.factorA.status, 'fail', JSON.stringify(m.engines || m.peerDependencies))
+    assert.equal(r.grade, 'red')
+    assert.ok(r.issueCategories.length > 0)
+    assert.equal(r.autoEligible, false)
+    assert.ok(r.findings.some((f) => f.severity === 'fail' && f.admissionInput === true))
   }
 })
 
-inspect.it('computeGrade: only the four contract grades are ever returned', () => {
-  const grades = new Set()
-  for (const a of ['pass', 'warn', 'fail']) {
-    for (const b of ['pass', 'warn', 'fail']) {
-      for (const rv of [RUNTIME, '', '0.3.0']) {
-        grades.add(inspect.ns.computeGrade(side(a), side(b), rv))
-      }
-    }
+test('a bundle with no engines and no DSH peers is unconstrained by version', () => {
+  const m = manifest({}, true)
+  const r = inspectBundleSync(input({ manifest: m }))
+  assert.equal(r.grade, 'green')
+  assert.ok(r.findings.some((f) => f.code === 'manifest.engines-missing' && f.severity === 'info'))
+})
+
+// ── management errors / conditioning ───────────────────────────────────────
+
+test('a general bundle error stays unlinked from an unrelated packaging failure but diagnostics are redacted', () => {
+  const m = manifest({ dsh: { bundle: { patch: '' } } })
+  const r = inspectBundleSync(input({
+    manifest: m,
+    admission: { observed: true, enabled: true, rows: [], bundleError: { code: 'operation-error', diagnostic: 'failed to read C:\\Users\\Secret User\\profile\\bad.yml' } },
+  }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, true)
+  assert.equal(r.verdictReason, 'multiple-issues')
+  assert.deepEqual(r.blockers, [])
+  assert.deepEqual(r.issueCategories.map((c) => c.id).sort(), ['packaging-defect', 'runtime-failure'])
+  assert.ok(r.findings.some((f) => f.code === 'activation.bundle-error' && f.causeKey === 'activation:bundle:operation-error'))
+  assert.equal(r.causes.some((c) => c.key === 'packaging:bundle-patch' && c.corroborated), false)
+  assert.equal(JSON.stringify(r).includes('Secret User'), false)
+  assert.equal(JSON.stringify(r).includes('C:\\Users'), false)
+})
+
+test('a general bundle error and an unrelated admission failure form independent report categories', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({
+    manifest: m,
+    admission: { observed: true, enabled: true, rows: [], bundleError: { code: 'operation-error', diagnostic: 'boom' } },
+  }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'multiple-issues')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, true)
+  assert.deepEqual(r.blockers, [])
+  assert.deepEqual(r.issueCategories.map((c) => c.id).sort(), ['admission-incompatible', 'runtime-failure'])
+  assert.ok(r.findings.some((f) => f.code === 'activation.bundle-error' && f.observed === true))
+})
+
+test('unsupported-platform links the packaging:bundle-platform cause', () => {
+  const other = process.platform === 'aix' ? 'sunos' : 'aix'
+  const m = manifest({ dsh: { bundle: { platforms: [other] } } })
+  const r = inspectBundleSync(input({
+    manifest: m,
+    admission: { observed: true, enabled: true, rows: [], bundleError: { code: 'unsupported-platform', platforms: [other] } },
+  }))
+  assert.equal(r.factorA.status, 'fail')
+  assert.ok(r.causes.some((c) => c.key === 'packaging:bundle-platform' && c.corroborated))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.eligible, true)
+})
+
+test('legacy admission.denied without bundleError still produces observed refusal evidence', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: { observed: true, enabled: true, rows: [], denied: true } }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.eligible, true)
+  assert.ok(r.findings.some((f) => f.code === 'dsh.denied' && f.observed === true))
+})
+
+// ── manifest packaging / client details ─────────────────────────────────────
+
+test('dsh.bundle.patch accepts a single existing file or an ordered array and rejects missing/escaping files', (t) => {
+  const dir = tmp(t)
+  writeFileSync(path.join(dir, 'index.js'), "export const inject = ['tools']\n")
+  writeFileSync(path.join(dir, 'a.yml'), '- insert: []\n')
+  writeFileSync(path.join(dir, 'b.yml'), '- insert: []\n')
+  const run = (patch) => inspectBundleSync(input({
+    manifest: manifest({ dsh: { bundle: { patch } } }),
+    dir,
+    injectSymbols: ['tools'],
+  }))
+  assert.equal(run('a.yml').factorA.status, 'pass')
+  assert.equal(run(['a.yml', 'b.yml']).factorA.status, 'pass')
+  for (const patch of ['', 'missing.yml', ['a.yml', 'missing.yml'], '../outside.yml', ['a.yml', ''], []]) {
+    const r = run(patch)
+    assert.ok(r.findings.some((f) => f.code === 'manifest.bundle-patch-missing' && f.severity === 'fail'), JSON.stringify(patch))
   }
-  for (const grade of grades) assert.ok(['green', 'yellow', 'red', 'unknown'].includes(grade), `unexpected grade ${grade}`)
 })
 
-// ---------------------------------------------------------------------------
-// inspectBundleSync — end-to-end grading on fixtures
-// ---------------------------------------------------------------------------
-inspect.it('fixture green: compatible manifest, admitted runtime, no findings', () => {
-  const report = inspect.ns.inspectBundleSync(input())
-  assert.equal(report.grade, 'green', `findings: ${JSON.stringify(report.findings, null, 2)}`)
-  assert.equal(report.factorA.status, 'pass')
-  assert.equal(report.factorB.status, 'pass')
-  assert.equal(report.runtimeVersion, RUNTIME)
-  assert.equal(report.name, 'dsh-fake-good')
-  assert.equal(report.version, '1.2.3')
-})
-
-inspect.it('fixture yellow (plugin side): a plugin-side failure that DSH does not adjudicate', () => {
-  // A non-web client platform fails L1 but is NOT an admission input, so side B
-  // stays pass and the grade is yellow. (An unsatisfied engines.dsh cannot be
-  // used for this: DSH denies it, making side B fail too and the grade red.)
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ dsh: { bundle: { patch: './cordis.patch.yml' }, client: { platform: 'ios' } } }) }),
-  )
-  assert.equal(report.factorA.status, 'fail', 'plugin side must fail')
-  assert.equal(report.factorB.status, 'pass', 'runtime side must still pass')
-  assert.equal(report.grade, 'yellow')
-  assert.ok(
-    report.findings.some((f) => f.code === 'manifest.client-platform'),
-    `expected manifest.client-platform, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
-})
-
-inspect.it('fixture yellow (runtime side): DSH denies admission but the plugin manifest is fine', () => {
-  // A bare `denied: true` with a manifest DSH does not itself reject: side A
-  // passes, side B fails, grade yellow.
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ peerDependencies: {} }), admission: { denied: true } }),
-  )
-  assert.equal(report.factorA.status, 'pass', 'plugin side must pass')
-  assert.equal(report.factorB.status, 'fail', 'runtime side must fail')
-  assert.equal(report.grade, 'yellow')
-  assert.ok(
-    report.findings.some((f) => f.code === 'dsh.denied'),
-    `expected dsh.denied, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
-})
-
-inspect.it('fixture red: plugin range unsatisfied AND DSH denies admission', () => {
-  // An unsatisfied engines.dsh fails BOTH sides by construction: it is the
-  // plugin's own claim failing (A) and DSH refusing to admit it (B).
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=0.3.0' } }), admission: { denied: true } }),
-  )
-  assert.equal(report.factorA.status, 'fail')
-  assert.equal(report.factorB.status, 'fail')
-  assert.equal(report.grade, 'red')
-  assert.equal(report.eligible, true, 'a red report with a GitHub repo is nudge-eligible')
-  assert.ok(report.findings.some((f) => f.code === 'manifest.engines-unsatisfied'))
-  assert.ok(report.findings.some((f) => f.code === 'dsh.denied'))
-})
-
-inspect.it('fixture unknown: no runtime version => grade unknown and not nudge-eligible', () => {
-  for (const runtime of [{ version: '', source: 'unknown' }, { version: null, source: 'unknown' }, {}]) {
-    const report = inspect.ns.inspectBundleSync(input({ runtime }))
-    assert.equal(report.grade, 'unknown', `runtime ${JSON.stringify(runtime)}`)
-    assert.equal(report.eligible, false, 'unknown grade must never be eligible for a nudge')
+test('dsh.bundle.platforms validates the list and the current host', () => {
+  const good = inspectBundleSync(input({ manifest: manifest({ dsh: { bundle: { patch: 'cordis.patch.yml', platforms: [process.platform] } } }) }))
+  assert.equal(good.factorA.status, 'pass')
+  for (const platforms of [[], ['not-a-platform'], 'win32', [42]]) {
+    const r = inspectBundleSync(input({ manifest: manifest({ dsh: { bundle: { patch: 'cordis.patch.yml', platforms } } }) }))
+    assert.ok(r.findings.some((f) => f.code === 'manifest.bundle-platform' && f.severity === 'fail'), JSON.stringify(platforms))
   }
+  const other = process.platform === 'aix' ? 'sunos' : 'aix'
+  const unsupported = inspectBundleSync(input({ manifest: manifest({ dsh: { bundle: { patch: 'cordis.patch.yml', platforms: [other] } } }) }))
+  assert.ok(unsupported.findings.some((f) => f.code === 'manifest.bundle-platform' && f.severity === 'fail'))
 })
 
-inspect.it('a failed loader row (activation) is evidence on the runtime side', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({ admission: { rows: [{ rowId: 'junpengjia', moduleName: 'dsh-fake-good', fiberPhase: 'failed', enabled: true }] } }),
-  )
-  assert.equal(report.factorB.status !== 'pass', true, 'a failed row must move the runtime side off pass')
-  assert.ok(
-    report.findings.some((f) => f.code === 'activation.row-failed'),
-    `expected activation.row-failed, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
+test('dsh.client wiring validates platform, inject, external and the ./client export', () => {
+  const withClient = (client, exports = { '.': './index.js', './client': './client.js' }) =>
+    manifest({ dsh: { client }, exports })
+
+  assert.equal(inspectBundleSync(input({ manifest: withClient({ platform: 'web', inject: ['@deepseek-ai/dsh-client-locale'] }) })).factorA.status, 'pass')
+
+  const cases = [
+    [{ platform: 'node' }, undefined, 'manifest.client-platform'],
+    [{ platform: '' }, undefined, 'manifest.client-platform'],
+    [{ platform: 'web', inject: 'bad' }, undefined, 'manifest.client-inject-missing'],
+    [{ platform: 'web', external: 'bad' }, undefined, 'manifest.client-external-invalid'],
+    [{ platform: 'web' }, { '.': './index.js' }, 'manifest.client-export-missing'],
+    [{ platform: 'web', immediately: 'yes' }, undefined, 'manifest.malformed'],
+  ]
+  for (const [client, exports, code] of cases) {
+    const r = inspectBundleSync(input({ manifest: withClient(client, exports) }))
+    assert.ok(r.findings.some((f) => f.code === code && f.severity === 'fail'), code)
+  }
+  const nonObject = inspectBundleSync(input({ manifest: manifest({ dsh: { client: 'yes' } }) }))
+  assert.ok(nonObject.findings.some((f) => f.code === 'manifest.malformed' && f.severity === 'fail'))
 })
 
-inspect.it('a bundle load error is evidence on the runtime side', () => {
-  const report = inspect.ns.inspectBundleSync(input({ admission: { bundleError: 'Cannot find module ./lib/index.js' } }))
-  assert.ok(
-    report.findings.some((f) => f.code === 'activation.bundle-error'),
-    `expected activation.bundle-error, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
+test('a missing or invalid package.json produces manifest.unreadable', (t) => {
+  for (const m of [null, undefined]) {
+    const r = inspectBundleSync(input({ manifest: m, injectSymbols: null }))
+    assert.equal(r.factorA.status, 'fail')
+    assert.ok(r.findings.some((f) => f.code === 'manifest.unreadable' && f.severity === 'fail'))
+  }
+  const dir = tmp(t)
+  writeFileSync(path.join(dir, 'package.json'), '{ not json')
+  assert.equal(readManifest(dir), null)
+  assert.equal(readManifest(path.join(dir, 'missing')), null)
 })
 
-inspect.it('a disabled row is informational only, it does not make the plugin incompatible', () => {
-  // A disabled plugin is the user's own choice, not an incompatibility.
-  const report = inspect.ns.inspectBundleSync(
-    input({ admission: { rows: [{ rowId: 'junpengjia', moduleName: 'dsh-fake-good', fiberPhase: 'active', enabled: false }] } }),
-  )
-  const finding = report.findings.find((f) => f.code === 'activation.disabled')
-  assert.ok(finding, 'expected activation.disabled')
-  assert.equal(finding.severity, 'info', 'disabled must never be a failure')
-  assert.equal(report.grade, 'green', 'a disabled but compatible plugin is still green')
+// ── symbols: inject / external / entry ──────────────────────────────────────
+
+test('optional inject services that are absent are notes, not failures', () => {
+  const r = inspectBundleSync(input({
+    injectSymbols: ['tools'],
+    injectOptional: ['optionalUi'],
+    hasService: (key) => key === 'tools',
+  }))
+  assert.equal(r.factorA.status, 'pass')
+  assert.equal(r.grade, 'green')
+  const symbols = r.layers.find((l) => l.id === 'symbols')
+  assert.match(symbols.note || '', /optional services absent: optionalUi/)
 })
 
-// ---------------------------------------------------------------------------
-// DSH admission rule (engines.dsh vs peerDependencies)
-// ---------------------------------------------------------------------------
-inspect.it('admission: a declared engines.dsh range decides alone — satisfied range with hostile peers is yellow, not red', () => {
-  // docs/API-CONTRACT.md: engines.dsh alone decides admission. A hostile peer
-  // range is therefore evidence (warn), never a hard failure, so side B passes;
-  // the peer warn on side A makes the overall grade yellow.
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({
-        engines: { dsh: RUNTIME_RANGE },
-        peerDependencies: { '@deepseek-ai/dsh-desktop-runtime': '>=99.0.0' },
-      }),
-      resolves: new Map(), // the peer is not installed => missing, not unsatisfied
-    }),
-  )
-  assert.equal(report.factorB.status, 'pass', 'engines.dsh alone decides admission, so side B passes')
-  assert.ok(
-    !report.findings.some((f) => f.severity === 'fail' && f.code.startsWith('manifest.')),
-    `a peer mismatch must not be a hard failure when engines.dsh is declared: ${JSON.stringify(report.findings)}`,
-  )
-  assert.ok(report.grade !== 'red', 'a peer mismatch alone must never reach red')
+test('a required inject service probe with no service table is unavailable, not a silent green', () => {
+  const r = inspectBundleSync(input({ injectSymbols: ['missingService'], hasService: undefined, serviceKeys: undefined }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'incomplete-coverage')
+  assert.equal(r.factorA.status, 'unknown')
+  assert.equal(r.coverage.complete, false)
+  assert.equal(r.layers.find((l) => l.id === 'symbols').probe, 'unavailable')
+  assert.equal(r.eligible, false)
+  assert.ok(r.blockers.includes('evidence_incomplete'))
 })
 
-inspect.it('admission: a declared but unsatisfied engines.dsh fails even when every peer matches', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({
-        engines: { dsh: '>=9.0.0' },
-        peerDependencies: { '@deepseek-ai/dsh-typert-protocol': RUNTIME_RANGE },
-      }),
-      resolves: goodResolves(),
-    }),
-  )
-  assert.equal(report.factorA.status, 'fail')
-  assert.ok(report.findings.some((f) => f.code === 'manifest.engines-unsatisfied'))
+test('disabled bundles ignore stale failed Loader rows, but a current bundle error is still observed evidence', () => {
+  const rows = [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'failed', enabled: false }]
+  const staleRow = inspectBundleSync(input({ admission: { observed: false, enabled: false, rows } }))
+  assert.equal(staleRow.grade, 'unknown')
+  assert.equal(staleRow.verdictReason, 'unobserved')
+  assert.equal(staleRow.factorB.status, 'unknown')
+  assert.equal(staleRow.factorB.observed, false)
+  assert.equal(staleRow.findings.some((f) => f.code === 'activation.row-failed'), false)
+
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  // DSH 0.3 lists an installed-but-unselected incompatible bundle with
+  // `enabled:false` AND a fresh `error.code='incompatible-version'`. That
+  // refusal is observed runtime evidence and must corroborate Factor A.
+  const refusal = inspectBundleSync(input({
+    manifest: m,
+    admission: {
+      observed: false, enabled: false, rows: [],
+      bundleError: { code: 'incompatible-version', incompatible: [{ name: m.name, version: m.version, runtimeVersion: RT, requirements: { 'engines.dsh': '^0.2.0' } }] },
+    },
+  }))
+  assert.equal(refusal.grade, 'red')
+  assert.equal(refusal.verdictReason, 'admission-incompatible')
+  assert.equal(refusal.factorB.status, 'fail')
+  assert.equal(refusal.factorB.observed, true)
+  assert.equal(refusal.activity, undefined)
+  assert.equal(refusal.activation.observed, true)
+  assert.equal(refusal.activation.enabled, false)
+  assert.equal(refusal.activation.error, 'incompatible-version')
+  assert.equal(refusal.eligible, true)
+  assert.deepEqual(refusal.blockers, [])
+  assert.ok(refusal.findings.some((f) => f.code === 'dsh.denied' && f.observed === true))
+  assert.ok(refusal.causes.some((c) => c.key === `engines.dsh:^0.2.0` && c.corroborated))
 })
 
-inspect.it('admission: with no engines.dsh, an out-of-range @deepseek-ai/dsh-* peer fails', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({
-        engines: { node: '>=20' },
-        peerDependencies: { '@deepseek-ai/dsh-typert-protocol': '>=99.0.0' },
-      }),
-      resolves: goodResolves(), // the peer IS installed, but outside the range
-    }),
-  )
-  assert.equal(report.factorA.status, 'fail')
-  assert.ok(
-    report.findings.some((f) => f.code === 'manifest.peer-unsatisfied'),
-    `expected manifest.peer-unsatisfied, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
+test('required inject services are checked through hasService or serviceKeys', () => {
+  const viaFn = inspectBundleSync(input({ injectSymbols: ['tools', 'nope'], hasService: (key) => key === 'tools' }))
+  assert.ok(viaFn.findings.some((f) => f.code === 'symbols.inject-unknown' && f.severity === 'fail'))
+  const viaKeys = inspectBundleSync(input({ injectSymbols: ['tools', 'nope'], hasService: undefined, serviceKeys: new Set(['tools']) }))
+  assert.ok(viaKeys.findings.some((f) => f.code === 'symbols.inject-unknown' && f.severity === 'fail'))
+  const noProbe = inspectBundleSync(input({ injectSymbols: ['tools', 'nope'], hasService: undefined, serviceKeys: undefined }))
+  assert.equal(noProbe.findings.some((f) => f.code === 'symbols.inject-unknown'), false)
 })
 
-inspect.it('admission: with no engines.dsh, matching @deepseek-ai/dsh-* peers pass', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({
-        engines: { node: '>=20' },
-        peerDependencies: {
-          '@deepseek-ai/dsh-typert-protocol': RUNTIME_RANGE,
-          '@deepseek-ai/dsh-credentials': '>=0.2.0-rc.1 <0.3.0-0',
-        },
-      }),
-      resolves: goodResolves({ '@deepseek-ai/dsh-credentials': { version: RUNTIME, source: 'resolve' } }),
-    }),
-  )
-  assert.equal(report.factorA.status, 'pass', `findings: ${JSON.stringify(report.findings)}`)
+test('an unreadable entry does not veto an otherwise proven admission refusal', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const admission = failingAdmission(m, '^0.2.0')
+  const r = inspectBundleSync(input({
+    manifest: m,
+    admission,
+    entryUnreadable: true,
+  }))
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'admission-incompatible')
+  assert.equal(r.factorB.status, 'fail')
+  assert.equal(r.coverage.complete, false)
+  assert.equal(r.layers.find((l) => l.id === 'symbols').probe, 'unavailable')
+  assert.equal(r.eligible, true)
+  assert.equal(r.blockers.includes('evidence_incomplete'), false)
+})
+
+test('absence of a static inject declaration is informational, not a failure', () => {
+  const r = inspectBundleSync(input({ injectSymbols: null }))
+  assert.equal(r.grade, 'green')
+  assert.ok(r.findings.some((f) => f.code === 'symbols.inject-missing' && f.severity === 'info'))
+})
+
+test('an unreadable entry marks the symbols probe unavailable and prevents a false green', () => {
+  const r = inspectBundleSync(input({ injectSymbols: null, entryUnreadable: true }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'incomplete-coverage')
+  assert.equal(r.coverage.complete, false)
+  assert.equal(r.factorA.status, 'unknown')
+  assert.equal(r.layers.find((l) => l.id === 'symbols').probe, 'unavailable')
+  assert.ok(r.findings.some((f) => f.code === 'manifest.entry-unreadable' && f.severity === 'info'))
+  assert.ok(r.blockers.includes('evidence_incomplete'))
+})
+
+test('client external modules accept direct graph ids, /client aliases and baseline modules', () => {
+  const m = manifest({ dsh: { client: { platform: 'web', external: ['@deepseek-ai/dsh-client-ui-primitives/client', 'react', '@deepseek-ai/missing-module'] } }, exports: { '.': './index.js', './client': './client.js' } })
+  const r = inspectBundleSync(input({
+    manifest: m,
+    clientGraph: ['@deepseek-ai/dsh-client-ui-primitives', 'react'],
+  }))
+  const missing = r.findings.filter((f) => f.code === 'symbols.client-external-missing')
+  assert.equal(missing.length, 1)
+  assert.match(missing[0].actual, /@deepseek-ai\/missing-module/)
+  assert.equal(missing[0].admissionInput, true)
+  assert.equal(r.factorA.status, 'fail')
+  assert.equal(r.grade, 'red')
+  assert.equal(r.verdictReason, 'api-defect')
+  assert.equal(r.eligible, true)
+  assert.equal(r.autoEligible, false)
+})
+
+test('missing client graph leaves the symbols probe unavailable instead of fabricating a pass', () => {
+  const m = manifest({ dsh: { client: { platform: 'web', external: ['react'] } }, exports: { '.': 'index.js', './client': 'client.js' } })
+  const r = inspectBundleSync(input({ manifest: m, clientGraph: undefined }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'incomplete-coverage')
+  assert.equal(r.factorA.status, 'unknown')
+  assert.equal(r.layers.find((l) => l.id === 'symbols').probe, 'unavailable')
+  assert.equal(r.coverage.complete, false)
+  assert.equal(r.eligible, false)
+  assert.ok(r.blockers.includes('evidence_incomplete'))
+  assert.match(r.layers.find((l) => l.id === 'symbols').note || '', /client module graph unavailable/)
+})
+
+test('readEntrySource reads main/exports/fallbacks and refuses traversal or huge files', (t) => {
+  const dir = tmp(t)
+  const parent = tmp(t)
+  const pkgDir = path.join(parent, 'pkg')
+  mkdirSync(pkgDir)
+  const outside = path.join(parent, 'outside.js')
+  writeFileSync(outside, "export const inject = ['evil']\n")
+  writeFileSync(path.join(dir, 'index.js'), "export const inject = ['tools']\n")
+  assert.match(readEntrySource(dir, { main: 'index.js' }), /inject/)
+  assert.match(readEntrySource(dir, { exports: { '.': './index.js' } }), /inject/)
+  // A package whose main escapes and has no in-package fallback reads nothing.
+  assert.equal(readEntrySource(pkgDir, { main: '../outside.js' }), '', 'path traversal is refused')
+  assert.equal(readEntrySource(pkgDir, { main: path.join(outside) }), '')
+  rmSync(path.join(dir, 'index.js'))
+  assert.equal(readEntrySource(dir, { main: 'index.js' }), '')
+  assert.equal(readEntrySource('', { main: 'index.js' }), '')
+})
+
+// ── coverage, budget, resolution, async gathering ───────────────────────────
+
+test('a tiny inspection budget skips remaining layers and never produces green', () => {
+  const r = inspectBundleSync(input({ budgetMs: 0.000001 }))
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'incomplete-coverage')
+  assert.equal(r.coverage.complete, false)
+  assert.ok(r.layers.some((l) => l.probe === 'skipped'))
+  assert.ok(r.findings.some((f) => f.code === 'probe.timeout' && f.severity === 'info'))
+  assert.ok(r.blockers.includes('evidence_incomplete'))
+  assert.equal(r.eligible, false)
+})
+
+test('peers without a resolution map leave the resolution probe unavailable and A unknown', () => {
+  const m = manifest({ peerDependencies: { '@deepseek-ai/dsh-web': '^0.3.0-rc.2' } }, true)
+  const r = inspectBundleSync(input({ manifest: m, resolves: null, admission: { observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }] } }))
+  const layer = r.layers.find((l) => l.id === 'resolution')
+  assert.equal(layer.probe, 'unavailable')
+  assert.equal(r.factorA.status, 'unknown')
+  assert.equal(r.grade, 'unknown')
+  assert.equal(r.verdictReason, 'incomplete-coverage')
+})
+
+test('resolution findings are advisory and never fail a green bundle', () => {
+  const m = manifest({ peerDependencies: { '@deepseek-ai/dsh-web': '^0.2.0', 'some-peer': '^1.0.0' } })
+  const r = inspectBundleSync(input({
+    manifest: m,
+    resolves: new Map([
+      ['@deepseek-ai/dsh-web', { version: '0.3.0-rc.2', source: 'installation' }],
+      ['some-peer', { version: '2.0.0', source: 'profile' }],
+    ]),
+  }))
+  assert.equal(r.grade, 'green')
+  const layer = r.layers.find((l) => l.id === 'resolution')
+  assert.equal(layer.status, 'pass')
+  assert.ok(layer.findings.length >= 2)
+  assert.ok(layer.findings.every((f) => f.severity === 'info' && f.admissionInput === false))
+})
+
+test('missing peers in the resolved map are informational only', () => {
+  const m = manifest({ peerDependencies: { '@deepseek-ai/dsh-web': '^0.3.0-rc.2' } }, true)
+  const r = inspectBundleSync(input({ manifest: m, resolves: new Map([['@deepseek-ai/dsh-web', { version: '', source: 'unknown' }]]) }))
+  assert.equal(r.factorA.status, 'pass')
+  assert.equal(r.grade, 'green')
+  assert.ok(r.findings.some((f) => f.code === 'manifest.peer-missing' && f.severity === 'info'))
+})
+
+test('resolvePeers uses resolveInstalledVersion and reports versions per peer', (t) => {
+  const dir = tmp(t)
+  const pkgDir = path.join(dir, 'node_modules', '@deepseek-ai', 'dsh-web')
+  mkdirSync(pkgDir, { recursive: true })
+  writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-web', version: '0.3.0-rc.2' }))
+  const map = resolvePeers(manifest({ peerDependencies: { '@deepseek-ai/dsh-web': '^0.3.0-rc.2' } }), { profileDir: dir, env: {}, resourceDirs: [] })
+  assert.equal(map.get('@deepseek-ai/dsh-web').version, '0.3.0-rc.2')
+  assert.equal(map.get('@deepseek-ai/dsh-web').source, 'profile')
+  assert.equal(resolvePeers(null).size, 0)
+})
+
+test('inspectBundle gathers manifest, entry, runtime and loaders asynchronously', async (t) => {
+  const dir = tmp(t)
+  const m = manifest({ engines: { dsh: '^0.3.0-rc.2' }, dsh: { client: { platform: 'web' } }, exports: { '.': './index.js', './client': './client.js' } })
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify(m))
+  writeFileSync(path.join(dir, 'index.js'), "export const inject = { required: ['tools'], optional: ['ui'] }\n// nothing else\n")
+  const report = await inspectBundle({
+    pkg: { name: 'demo-plugin', version: '1.0.0', dir },
+    runtime: { version: RT, source: 'env' },
+    profileDir: dir,
+    budgetMs: 5000,
+    loaders: {
+      admission: async () => ({ observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }] }),
+      clientGraph: async () => ['react'],
+      hasService: (key) => key === 'tools',
+      repo: async () => ({ owner: 'from-loader', repo: 'repo', via: 'source' }),
+    },
+  })
+  assert.equal(report.grade, 'green')
+  assert.equal(report.repo, 'from-loader/repo')
+  assert.equal(report.repoVia, 'source')
+  assert.equal(report.eligible, false)
+  assert.ok(report.findings.every((f) => typeof f.id === 'string'))
+})
+
+test('inspectBundle tolerates failing or absent loaders without throwing', async () => {
+  const report = await inspectBundle({
+    pkg: { name: 'demo-plugin', version: '1.0.0', manifest: manifest() },
+    runtime: { version: RT, source: 'env' },
+    admission: undefined,
+    budgetMs: 5000,
+    loaders: {
+      admission: async () => { throw new Error('manager down') },
+      repo: async () => { throw new Error('no repo') },
+    },
+  })
+  assert.equal(report.grade, 'unknown')
+  assert.equal(report.factorB.status, 'unknown')
+  assert.equal(report.repo, null)
+})
+
+test('inspectBundle sync fallback reads peers and respects explicit injectSymbols', async () => {
+  const report = await inspectBundle({
+    pkg: { name: 'demo-plugin', version: '1.0.0', manifest: manifest({ peerDependencies: { '@deepseek-ai/dsh-web': '^0.3.0-rc.2' } }) },
+    runtime: { version: RT, source: 'env' },
+    admission: { observed: true, enabled: true, rows: [{ rowId: 'main', moduleName: 'demo-plugin', fiberPhase: 'active', enabled: true }] },
+    injectSymbols: ['tools'],
+    hasService: (key) => key === 'tools',
+    repo: { owner: 'acme', repo: 'demo-plugin', via: 'manifest' },
+    budgetMs: 5000,
+    env: {},
+  })
+  assert.equal(report.repo, 'acme/demo-plugin')
   assert.equal(report.grade, 'green')
 })
 
-inspect.it('admission: an empty engines.dsh counts as incompatible', () => {
-  const report = inspect.ns.inspectBundleSync(input({ manifest: goodManifest({ engines: { dsh: '' } }) }))
-  assert.equal(report.factorA.status, 'fail')
-  assert.ok(
-    report.findings.some((f) => ['manifest.engines-unsatisfied', 'manifest.engines-missing'].includes(f.code)),
-    `expected an engines finding, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
+// ── signatures and dedupe ───────────────────────────────────────────────────
+
+test('inspectBundleSync report signatures are consistent with dedupeSignature and legacySignatureOf', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const r = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0') }))
+  assert.match(r.signature, /^v2:[a-f0-9]{64}$/)
+  assert.equal(dedupeSignature(r), r.signature)
+  assert.match(r.legacySignature, /^[a-f0-9]{64}$/)
+  assert.equal(legacySignatureOf(r), r.legacySignature)
 })
 
-inspect.it('admission: an invalid engines.dsh string counts as incompatible', () => {
-  const report = inspect.ns.inspectBundleSync(input({ manifest: goodManifest({ engines: { dsh: 'not a range' } }) }))
-  assert.equal(report.factorA.status, 'fail')
+test('a red report keeps its v2 signature across runtime patch/prerelease metadata', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const a = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0'), runtime: { version: '0.3.0-rc.2', source: 'env' } }))
+  const b = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0'), runtime: { version: '0.3.1', source: 'env' } }))
+  assert.equal(a.signature, b.signature)
+  assert.notEqual(a.legacySignature, b.legacySignature, 'v1 includes the exact runtime spelling')
 })
 
-inspect.it('admission: an installed exemption keeps the runtime side off fail despite an out-of-range manifest', () => {
-  // compatibility.json shape: { exact 'package@version': [exact runtime versions] }
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({ engines: { dsh: '>=0.3.0' } }),
-      admission: { exempted: { 'dsh-fake-good@1.2.3': [RUNTIME] } },
-    }),
-  )
-  // An exemption is DSH admitting the plugin under a recorded caution, so the
-  // runtime side is no longer a failure (the engine reports it as warn).
-  assert.notEqual(report.factorB.status, 'fail', 'an exemption must clear the runtime-side failure')
-  assert.ok(
-    report.findings.some((f) => f.code === 'dsh.exempted'),
-    `expected dsh.exempted, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
-  assert.equal(report.grade, 'yellow', 'the plugin side still fails, so the overall grade is yellow, not red')
-  assert.equal(report.eligible, false, 'only red is eligible')
+test('repeated inspection is idempotent for findings, causes and signature', () => {
+  const m = manifest({ engines: { dsh: '^0.2.0' } })
+  const one = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0') }))
+  const two = inspectBundleSync(input({ manifest: m, admission: failingAdmission(m, '^0.2.0') }))
+  assert.equal(one.signature, two.signature)
+  assert.equal(one.grade, two.grade)
+  assert.deepEqual(one.findings.map((f) => f.code), two.findings.map((f) => f.code))
 })
 
-inspect.it('admission: an exemption for a different runtime version does not apply', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({ engines: { dsh: '>=0.3.0' } }),
-      admission: { exempted: { 'dsh-fake-good@1.2.3': ['0.2.0'] } },
-    }),
-  )
-  assert.equal(report.factorB.status, 'fail', 'an exemption for another version must not admit this one')
-  assert.equal(report.grade, 'red')
-})
-
-inspect.it('admission: no repository => repo finding, still graded, but not nudge-eligible', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({
-      manifest: goodManifest({ repository: undefined, bugs: undefined, homepage: undefined, engines: { dsh: '>=0.3.0' } }),
-      repo: undefined, // the engine derives the repo from the manifest; there is none here
-    }),
-  )
-  assert.equal(report.repo, null, `expected no repo, got ${report.repo}`)
-  assert.equal(report.grade, 'red', 'the grade is still computed without a repository')
-  assert.equal(report.eligible, false, 'no repository means no nudge, even at red')
-  assert.ok(
-    report.findings.some((f) => f.code === 'repo.missing'),
-    `expected repo.missing, got ${report.findings.map((f) => f.code).join(', ') || '(none)'}`,
-  )
-})
-
-// ---------------------------------------------------------------------------
-// report shape / invariants
-// ---------------------------------------------------------------------------
-inspect.it('report carries the contract shape', () => {
-  const report = inspect.ns.inspectBundleSync(input())
-  for (const key of [
-    'name',
-    'version',
-    'title',
-    'repo',
-    'runtimeVersion',
-    'runtimeSource',
-    'checkedAt',
-    'grade',
-    'eligible',
-    'factorA',
-    'factorB',
-    'layers',
-    'findings',
-    'activation',
-    'dedupe',
-  ]) {
-    assert.ok(key in report, `Report is missing ${key}`)
-  }
-  assert.deepEqual(
-    report.layers.map((l) => l.id),
-    ['manifest', 'resolution', 'symbols', 'activation'],
-    'layers must be the four contract layers in order',
-  )
-  for (const layer of report.layers) {
-    assert.ok(['pass', 'warn', 'fail', 'skip'].includes(layer.status), `layer ${layer.id} has status ${layer.status}`)
-    assert.ok(Array.isArray(layer.findings), `layer ${layer.id} must carry a findings array`)
-  }
-  for (const finding of report.findings) {
-    assert.equal(typeof finding.code, 'string')
-    assert.ok(['info', 'warn', 'fail'].includes(finding.severity), `finding ${finding.code} severity ${finding.severity}`)
-    assert.equal(typeof finding.message, 'string')
-  }
-  assert.deepEqual(Object.keys(report.activation).sort(), ['error', 'rows'])
-  for (const key of ['key', 'lastNudgedAt', 'allowedAt', 'duplicate']) {
-    assert.ok(key in report.dedupe, `Report.dedupe is missing ${key}`)
-  }
-})
-
-inspect.it('report grade is always consistent with its own factor verdicts', () => {
-  const cases = [
-    input(),
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }) }),
-    input({ admission: { denied: true } }),
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), admission: { denied: true } }),
-    input({ runtime: { version: '', source: 'unknown' } }),
-  ]
-  for (const [index, fixture] of cases.entries()) {
-    const report = inspect.ns.inspectBundleSync(fixture)
-    assert.equal(
-      report.grade,
-      inspect.ns.computeGrade(report.factorA, report.factorB, report.runtimeVersion),
-      `case ${index}: grade disagrees with computeGrade(factorA, factorB, runtimeVersion)`,
-    )
-    assert.equal(report.eligible, report.grade === 'red' && report.repo !== null, `case ${index}: eligible flag`)
-  }
-})
-
-inspect.it('inspectBundleSync is idempotent and does not mutate its input', () => {
-  const fixture = input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), admission: { denied: true } })
-  const snapshot = JSON.stringify(fixture)
-  const a = inspect.ns.inspectBundleSync(fixture)
-  const b = inspect.ns.inspectBundleSync(fixture)
-  assert.equal(JSON.stringify(fixture), snapshot, 'the input fixture was mutated')
-  assert.equal(a.grade, b.grade)
-  assert.equal(a.dedupe.key, b.dedupe.key)
-  assert.deepEqual(a.findings.map((f) => f.code), b.findings.map((f) => f.code))
-})
-
-// ---------------------------------------------------------------------------
-// dedupe signatures
-// ---------------------------------------------------------------------------
-inspect.it('dedupeSignature is stable across re-runs', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), admission: { denied: true } }),
-  )
-  const first = inspect.ns.dedupeSignature(report)
-  const second = inspect.ns.dedupeSignature(report)
-  assert.equal(first, second)
-  assert.match(first, /^[a-f0-9]{64}$/, 'signature must be a sha256 hex digest')
-})
-
-inspect.it('dedupeSignature ignores object key order', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), admission: { denied: true } }),
-  )
-  const reordered = Object.fromEntries(Object.entries(report).reverse())
-  assert.equal(inspect.ns.dedupeSignature(reordered), inspect.ns.dedupeSignature(report))
-})
-
-inspect.it('dedupeSignature ignores finding order', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), admission: { denied: true } }),
-  )
-  const shuffled = { ...report, findings: [...report.findings].reverse() }
-  assert.equal(inspect.ns.dedupeSignature(shuffled), inspect.ns.dedupeSignature(report))
-})
-
-inspect.it('dedupeSignature changes with plugin version, runtime version, or failure set', () => {
-  const base = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }) }),
-  )
-  const signature = inspect.ns.dedupeSignature(base)
-
-  const otherVersion = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ version: '1.2.4', engines: { dsh: '>=9.0.0' } }) }),
-  )
-  assert.notEqual(inspect.ns.dedupeSignature(otherVersion), signature, 'a new plugin version is a new signature')
-
-  const otherRuntime = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), runtime: { version: '0.2.2', source: 'env' } }),
-  )
-  assert.notEqual(inspect.ns.dedupeSignature(otherRuntime), signature, 'a new runtime version is a new signature')
-
-  const cleanPlugin = inspect.ns.inspectBundleSync(input())
-  assert.notEqual(inspect.ns.dedupeSignature(cleanPlugin), signature, 'a different failure set is a different signature')
-})
-
-inspect.it('dedupeSignature equals report.dedupe.key (one canonical value)', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }), admission: { denied: true } }),
-  )
-  assert.equal(inspect.ns.dedupeSignature(report), report.dedupe.key)
-})
-
-inspect.it('stable finding codes: the engine only emits codes declared in contract.CODES', async () => {
-  const { default: assert2 } = await import('node:assert/strict')
-  const contract = await import('../lib/contract.js')
-  const known = new Set(Object.values(contract.CODES))
-  const reports = [
-    inspect.ns.inspectBundleSync(input()),
-    inspect.ns.inspectBundleSync(input({ manifest: goodManifest({ engines: { dsh: '>=9.0.0' } }) })),
-    inspect.ns.inspectBundleSync(input({ admission: { denied: true, bundleError: 'boom' } })),
-    inspect.ns.inspectBundleSync(input({ manifest: goodManifest({ repository: undefined, dsh: { bundle: {} } }) })),
-  ]
-  const unknown = new Set()
-  for (const report of reports) {
-    for (const finding of report.findings) {
-      if (!known.has(finding.code)) unknown.add(finding.code)
-    }
-  }
-  assert2.deepEqual([...unknown], [], `findings use codes outside contract.CODES: ${[...unknown].join(', ')}`)
-})
-
-// ---------------------------------------------------------------------------
-// static symbol extraction (L3)
-// ---------------------------------------------------------------------------
-inspect.it('extractInjectSymbols reads `export const inject = [...]`', () => {
-  const source = [
-    "import { Service } from './service.js'",
-    '',
-    'export const inject = [',
-    "  'settings',",
-    "  'credentials',",
-    "  'webServer',",
-    ']',
-    '',
-    'export function apply(ctx) {}',
-  ].join('\n')
-  assert.deepEqual(inspect.ns.extractInjectSymbols(source).sort(), ['credentials', 'settings', 'webServer'])
-})
-
-inspect.it('extractInjectSymbols accepts double quotes and returns a de-duplicated list', () => {
-  const source = 'export const inject = ["settings", "remote", "settings"]\n'
-  assert.deepEqual(inspect.ns.extractInjectSymbols(source).sort(), ['remote', 'settings'])
-})
-
-inspect.it('extractInjectSymbols returns a falsy/empty result when nothing is declared', () => {
-  // The engine distinguishes "not declared" (null) from "declared empty" ([]);
-  // both are acceptable here as long as nothing is reported as missing.
-  for (const source of ['export function apply() {}\n', '']) {
-    const result = inspect.ns.extractInjectSymbols(source)
-    assert.ok(
-      result === null || (Array.isArray(result) && result.length === 0),
-      `expected null or [] for an entry with no inject declaration, got ${JSON.stringify(result)}`,
-    )
-  }
-})
-
-inspect.it('extractInjectSymbols tolerates an explicitly empty declaration', () => {
-  const result = inspect.ns.extractInjectSymbols('export const inject = []\n')
-  assert.ok(result === null || (Array.isArray(result) && result.length === 0), JSON.stringify(result))
-})
-
-inspect.it('missingSymbols reports what the live context does not provide', () => {
-  assert.deepEqual(inspect.ns.missingSymbols(['a', 'b'], ['a', 'b']).sort(), [])
-  assert.deepEqual(inspect.ns.missingSymbols(['a', 'b', 'c'], ['a']).sort(), ['b', 'c'])
-  assert.deepEqual(inspect.ns.missingSymbols([], ['a']).sort(), [])
-})
-
-inspect.it('missingSymbols accepts a Set of provided services', () => {
-  assert.deepEqual(inspect.ns.missingSymbols(['a', 'b'], new Set(['a'])).sort(), ['b'])
-  assert.deepEqual(inspect.ns.missingSymbols(['a', 'b'], ['a', 'b']).sort(), [])
-})
-
-inspect.it('missingSymbols reports every key when nothing is provided', () => {
-  assert.deepEqual(inspect.ns.missingSymbols(['a', 'b', 'c'], []).sort(), ['a', 'b', 'c'])
-  assert.deepEqual(inspect.ns.missingSymbols([], ['a']).sort(), [])
-})
-
-inspect.it('a missing service symbol is a hard failure on the plugin side', () => {
-  const report = inspect.ns.inspectBundleSync(
-    input({ serviceKeys: ['settings'], admission: {} }),
-  )
-  // The fixture manifest declares no inject symbols, so nothing can be missing.
-  assert.equal(report.factorA.status, 'pass')
-})
-
-// ---------------------------------------------------------------------------
-// inspectBundle (async, disk-backed) — cold path
-// ---------------------------------------------------------------------------
-inspect.it('inspectBundle (async) resolves rather than rejecting and agrees with inspectBundleSync', async () => {
-  const fixtures = [
-    input(), // green
-    input({ manifest: goodManifest({ engines: { dsh: '>=0.3.0' } }), admission: { denied: true } }), // red
-    input({ runtime: { version: '', source: 'unknown' } }), // unknown
-    input({ manifest: goodManifest({ dsh: { bundle: { patch: './cordis.patch.yml' }, client: { platform: 'ios' } } }) }), // yellow
-  ]
-  for (const [index, fixture] of fixtures.entries()) {
-    const sync = inspect.ns.inspectBundleSync(fixture)
-    let report
-    await assert.doesNotReject(async () => {
-      report = await inspect.ns.inspectBundle(fixture)
-    }, `fixture ${index}: inspectBundle must never reject`)
-    assert.equal(report.grade, sync.grade, `fixture ${index}: async and sync grades disagree`)
-    assert.equal(report.name, sync.name)
-    assert.equal(report.dedupe.key, sync.dedupe.key)
-  }
-})
-
-inspect.it('inspectBundle with an unknown runtime never throws and grades unknown', async () => {
-  const report = await inspect.ns.inspectBundle(input({ runtime: { version: '', source: 'unknown' } }))
-  assert.equal(report.grade, 'unknown')
-  assert.equal(report.eligible, false)
-})
-
-inspect.it('inspectBundle tolerates a missing directory and a missing entry file', async () => {
-  const report = await inspect.ns.inspectBundle({
-    pkg: { name: 'dsh-fake-nodir', version: '1.0.0', manifest: goodManifest({ name: 'dsh-fake-nodir' }), dir: join(tmpdir(), 'jj-does-not-exist') },
-    runtime: { version: RUNTIME, source: 'env' },
-    repo: 'example/dsh-fake-nodir',
-    serviceKeys: [],
-    clientGraph: [],
-  })
-  assert.ok(['green', 'yellow', 'red', 'unknown'].includes(report.grade), `unexpected grade ${report.grade}`)
-  const symbols = report.layers.find((layer) => layer.id === 'symbols')
-  assert.ok(['pass', 'skip', 'warn', 'fail'].includes(symbols.status))
-})
-
-// ---------------------------------------------------------------------------
-// store: dedupe window + history (fs-backed, temp profile dir)
-// ---------------------------------------------------------------------------
-if (storeMod.ok) {
-  await test('lib/host/store.js exposes the locked surface', async (t) => {
-    await expectExports(t, storeMod, 'lib/host/store.js', ['createStore', 'signatureOf'])
-  })
-}
-
-store.it('store: a second nudge inside the window is a duplicate, after the window it is allowed', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'jj-store-'))
-  try {
-    const storeApi = store.ns.createStore({ profileDir: dir })
-    const t0 = 1_700_000_000_000
-    const day = 86_400_000
-    const first = storeApi.dedupeFor('example/repo', 'dsh-fake-good', 'abc123', 30, t0)
-    assert.equal(first.duplicate, false, 'the first nudge is never a duplicate')
-
-    storeApi.recordNudge({
-      at: t0,
-      package: 'dsh-fake-good',
-      version: '1.0.0',
-      runtimeVersion: RUNTIME,
-      repo: 'example/repo',
-      signature: 'abc123',
-      mode: 'draft',
-      outcome: 'drafted',
-      url: 'https://github.com/example/repo/issues/new',
-      number: null,
-    })
-
-    const sameDay = storeApi.dedupeFor('example/repo', 'dsh-fake-good', 'abc123', 30, t0 + day)
-    assert.equal(sameDay.duplicate, true, 'one day later is still inside the 30-day window')
-
-    const afterWindow = storeApi.dedupeFor('example/repo', 'dsh-fake-good', 'abc123', 30, t0 + 31 * day)
-    assert.equal(afterWindow.duplicate, false, '31 days later the window has reopened')
-
-    const history = storeApi.history()
-    assert.equal(history.length, 1)
-    assert.equal(history[0].signature, 'abc123')
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-store.it('store: state survives a reload and a corrupt state file degrades instead of throwing', async () => {
-  const { writeFile, mkdir } = await import('node:fs/promises')
-  const dir = await mkdtemp(join(tmpdir(), 'jj-store-'))
-  try {
-    const storeApi = store.ns.createStore({ profileDir: dir })
-    storeApi.recordNudge({
-      at: Date.now(),
-      package: 'dsh-fake-good',
-      version: '1.0.0',
-      runtimeVersion: RUNTIME,
-      repo: 'example/repo',
-      signature: 'deadbeef',
-      mode: 'draft',
-      outcome: 'drafted',
-      url: null,
-      number: null,
-    })
-    const reloaded = store.ns.createStore({ profileDir: dir })
-    assert.equal(reloaded.history().length, 1, 'state must survive a store reload')
-
-    await mkdir(join(dir, '.junpeng-jia'), { recursive: true })
-    await writeFile(join(dir, '.junpeng-jia', 'state.json'), '{ this is not json', 'utf8')
-    const recovered = store.ns.createStore({ profileDir: dir })
-    assert.deepEqual(recovered.history(), [], 'a corrupt state file must degrade to an empty history')
-    assert.doesNotThrow(() => recovered.dedupeFor('example/repo', 'dsh-fake-good', 'deadbeef', 30, Date.now()))
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-store.it('store: the daily issue cap is enforced', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'jj-store-'))
-  try {
-    const storeApi = store.ns.createStore({ profileDir: dir })
-    const now = Date.now()
-    for (let i = 0; i < 3; i += 1) {
-      storeApi.recordNudge({
-        at: now,
-        package: `dsh-fake-${i}`,
-        version: '1.0.0',
-        runtimeVersion: RUNTIME,
-        repo: 'example/repo',
-        signature: `sig-${i}`,
-        mode: 'auto',
-        outcome: 'filed',
-        url: null,
-        number: i + 1,
-      })
-    }
-    // Signature is countIssuesToday(at, maxIssuesPerDay) — date first.
-    const capped = storeApi.countIssuesToday(now, 3)
-    assert.equal(capped.count, 3)
-    assert.equal(capped.allowed, false, 'the daily cap must close after maxIssuesPerDay')
-    const withHeadroom = storeApi.countIssuesToday(now, 5)
-    assert.equal(withHeadroom.allowed, true)
-    const emptyDay = storeApi.countIssuesToday(now + 86_400_000, 3)
-    assert.equal(emptyDay.count, 0, 'the counter is per-day, not cumulative')
-    assert.equal(emptyDay.allowed, true)
-  } finally {
-    await rm(dir, { recursive: true, force: true })
-  }
-})
-
-store.it('store: signatureOf() is order-independent', () => {
-  const a = store.ns.signatureOf({
-    package: 'dsh-fake-good',
-    version: '1.0.0',
-    runtimeVersion: RUNTIME,
-    findings: [{ code: 'b.code' }, { code: 'a.code' }],
-    missingSymbols: ['x', 'y'],
-  })
-  const b = store.ns.signatureOf({
-    missingSymbols: ['y', 'x'],
-    findings: [{ code: 'a.code' }, { code: 'b.code' }],
-    runtimeVersion: RUNTIME,
-    version: '1.0.0',
-    package: 'dsh-fake-good',
-  })
-  assert.equal(a, b)
-  assert.match(a, /^[a-f0-9]{64}$/)
-})
-
-// ---------------------------------------------------------------------------
-// repo resolution (GitHub only)
-// ---------------------------------------------------------------------------
-const ACCEPTED = [
-  ['https://github.com/owner/repo.git', 'owner', 'repo'],
-  ['https://github.com/owner/repo', 'owner', 'repo'],
-  ['git+https://github.com/owner/repo.git', 'owner', 'repo'],
-  ['git+ssh://git@github.com/owner/repo.git', 'owner', 'repo'],
-  ['ssh://git@github.com/owner/repo.git', 'owner', 'repo'],
-  ['git@github.com:owner/repo.git', 'owner', 'repo'],
-  ['git@github.com:owner/repo', 'owner', 'repo'],
-  ['git://github.com/owner/repo.git', 'owner', 'repo'],
-  ['https://github.com/owner/repo.git#v1.2.3', 'owner', 'repo'],
-  ['https://www.github.com/owner/repo', 'owner', 'repo'],
-  ['owner/repo', 'owner', 'repo'],
-]
-
-for (const [url, owner, repo] of ACCEPTED) {
-  github.it(`resolveRepo accepts ${url}`, () => {
-    const resolved = github.ns.resolveRepo({ repository: { type: 'git', url } })
-    assert.ok(resolved, `${url} must resolve`)
-    assert.equal(resolved.owner, owner)
-    assert.equal(resolved.repo, repo)
-    assert.equal(typeof resolved.url, 'string')
-  })
-}
-
-github.it('resolveRepo accepts a string repository field', () => {
-  assert.equal(github.ns.resolveRepo({ repository: 'https://github.com/owner/repo.git' }).repo, 'repo')
-  // `resolveRepo` takes a manifest object (see docs/API-CONTRACT.md); a bare URL
-  // is the job of parseGithubRepo.
-  assert.equal(github.ns.parseGithubRepo('git+https://github.com/owner/repo.git').owner, 'owner')
-})
-
-github.it('resolveRepo falls back to bugs.url, then homepage', () => {
-  const viaBugs = github.ns.resolveRepo({
-    bugs: { url: 'https://github.com/owner/repo/issues' },
-  })
-  assert.ok(viaBugs, 'bugs.url must be used when repository is absent')
-  assert.equal(viaBugs.repo, 'repo')
-
-  const viaHomepage = github.ns.resolveRepo({ homepage: 'https://github.com/owner/repo#readme' })
-  assert.ok(viaHomepage, 'homepage must be used as a last resort')
-  assert.equal(viaHomepage.repo, 'repo')
-})
-
-github.it('resolveRepo rejects non-GitHub hosts', () => {
-  for (const url of [
-    'https://gitlab.com/owner/repo.git',
-    'https://bitbucket.org/owner/repo.git',
-    'git@gitlab.com:owner/repo.git',
-    'https://gitee.com/owner/repo.git',
-    'https://example.com/owner/repo',
-  ]) {
-    assert.equal(github.ns.resolveRepo({ repository: { type: 'git', url } }), null, `${url} must be rejected`)
-  }
-})
-
-github.it('resolveRepo rejects missing/empty/nonsense repository fields', () => {
-  for (const manifest of [{}, { repository: undefined }, { repository: {} }, { repository: { url: '' } }, { repository: 42 }]) {
-    assert.equal(github.ns.resolveRepo(manifest), null, `${JSON.stringify(manifest)} must not resolve`)
-  }
-})
-
-github.it('resolveRepoFor honours repoOverrides for a package name', () => {
-  const resolved = github.ns.resolveRepoFor(
-    'dsh-fake-norepo',
-    { name: 'dsh-fake-norepo', version: '1.0.0' },
-    { 'dsh-fake-norepo': 'override-owner/override-repo' },
-  )
-  assert.ok(resolved, 'an override must resolve even without a repository field')
-  assert.equal(resolved.owner, 'override-owner')
-  assert.equal(resolved.repo, 'override-repo')
-
-  const overridden = github.ns.resolveRepoFor(
-    'dsh-fake-norepo',
-    { repository: 'https://github.com/real/repo.git' },
-    { 'dsh-fake-norepo': 'override-owner/override-repo' },
-  )
-  assert.equal(overridden.owner, 'override-owner', 'an override wins over the manifest repository')
-})
-
-github.it('parseGithubRepo is a pure URL parser', () => {
-  assert.deepEqual(
-    { owner: github.ns.parseGithubRepo('https://github.com/o/r.git').owner, repo: github.ns.parseGithubRepo('https://github.com/o/r.git').repo },
-    { owner: 'o', repo: 'r' },
-  )
-  assert.equal(github.ns.parseGithubRepo('https://gitlab.com/o/r'), null)
+test('dedupe input from the caller is normalised into the report', () => {
+  const r = inspectBundleSync(input({ dedupe: { key: 'custom-key', lastNudgedAt: 123, allowedAt: 456, duplicate: true } }))
+  assert.deepEqual(r.dedupe, { key: 'custom-key', lastNudgedAt: 123, allowedAt: 456, duplicate: true })
 })
