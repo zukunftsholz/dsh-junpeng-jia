@@ -41,7 +41,7 @@ node --test "test/*.test.mjs"
 - Node 24 不接受裸目录参数（`node --test test/` 会报 “Cannot find module …\test”）；统一用带引号的 glob。Node 版本要求见 `package.json`：`^24.22.3 || >=26.13.1`。
 - `scripts/verify.mjs` 退出码：`0` 全部通过；`1` 存在真实失败；`2` 有检查因文件尚未落盘而 BLOCKED。**交付前必须 `0` 且没有 blocked**。
 - 门禁覆盖（零依赖、只静态读取、不执行插件代码，不触网）：
-  1. **清单**：`name`、`version`（0.3.0）、`type: module`、`main`、`exports`（`.`、`./client`、`./package.json`、`./locale/*.json`、`./icon`）、`dsh.bundle.patch`（`./cordis.patch.yml`）、`dsh.client.platform: web`、`files` 与各目标存在、`engines.dsh ^0.3.0-rc.4`、`engines.node ^24.22.3 || >=26.13.1`、peers（cordis `~4.2.0`、schemastery `~3.20.0`、dsh-typert-protocol `>=0.3.0-rc.4 <0.4.0-0`）、`private:true`。
+  1. **清单**：`name`、`version`（0.3.0）、`type: module`、`main`、`exports`（`.`、`./client`、`./package.json`、`./locale/*.json`、`./icon`）、`dsh.bundle.patch`（`./cordis.patch.yml`）、`dsh.client.platform: web`、`files` 与各目标存在、`engines.dsh ^0.3.0-rc.4`、`engines.node ^24.22.3 || >=26.13.1`、peers（cordis `~4.2.0`、schemastery `~3.20.0`、dsh-typert-protocol `>=0.3.0-rc.4 <0.4.0-0`）、npm 可发布元数据（非 `private`、`author`、`keywords`）。
   2. **bundle patch**：内容含 `junpengjia` 行。
   3. **contract**：可 import；常量；`REMOTE_METHODS` 为 10 个方法；`REMOTE_PARAMETERS` 与单标识符形参对应；codes/layers；DEFAULTS 与 Config schema 一致。
   4. **源码**：`sources.present`；全部 `lib/**/*.js` 通过 `node --check`；Client 不 import Harness UI 内部包；Client `TYPERT_REMOTE` 方法与参数同 contract；Host service 实现 10 个方法且使用稳定 remote marker；`index.js` 注册工具与服务；vendored semver 完整；Client 只使用允许的 14 个主题 token（不含被禁止的旧 token/硬编码颜色）；ZH/EN 字典 key parity；无障碍静态断言（真实按钮/label、aria、focus-visible 等）。

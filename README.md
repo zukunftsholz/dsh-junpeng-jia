@@ -1,149 +1,122 @@
-# dsh-junpeng-jia
+﻿# dsh-junpeng-jia
 
-**v0.3.0** · Evidence-based compatibility inspection for third-party DeepSeek
-Harness (DSH) plugins, with a graded **dual-factor** verdict and a
-**preview-first** GitHub update-request ("nudge") flow.
+English | [中文](./README.zh.md)
 
-The plugin answers one question: *is this third-party plugin actually broken on
-the DSH version I am running, and is there independent runtime evidence for
-it?* It only offers to prepare an update request when the plugin's own
-declarations/API use (Factor A) **and** what DSH actually reports or enforces at
-runtime (Factor B) fail on the **same root cause**. A red verdict is not enough
-by itself — evidence must be complete, the repository must be known, and the
-result must not rest on a manually assumed runtime version or a version
-exemption.
+[![npm](https://img.shields.io/npm/v/dsh-junpeng-jia.svg)](https://www.npmjs.com/package/dsh-junpeng-jia)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-junpeng-jia.svg)](https://www.npmjs.com/package/dsh-junpeng-jia)
+[![license](https://img.shields.io/npm/l/dsh-junpeng-jia.svg)](./LICENSE)
+[![DeepSeek Harness](https://img.shields.io/badge/DeepSeek%20Harness-0.3.0--rc.4-4f6bff)](https://github.com/deepseek-ai/deepseek-harness)
 
-This repository is the installable bundle: the repository root is the package
-root, so the git address can be installed directly.
+**dsh-junpeng-jia** is a **DeepSeek Harness (DSH) plugin** for **third-party DSH plugin compatibility inspection, evidence-based issue triage, and preview-first GitHub update requests**. It lives in the DSH **Plugins** page, checks installed third-party plugins against the running Harness version, explains failures as grouped root causes, and turns confirmed findings into a maintainer-ready GitHub issue draft — without ever executing third-party plugin code.
 
-- Host half: [`lib/`](lib/) — inspection engine, DSH admission replica, runtime
-  resolution, vendored semver, GitHub client, dedupe store, Typert Remote
-  service, agent tool.
-- Client half: [`lib/client.js`](lib/client.js) — Plugins-page badge and detail
-  section, a **Compatibility** tab, and the settings panel.
-- Bundle patch: [`cordis.patch.yml`](cordis.patch.yml) (row id `junpengjia`).
+> **It answers one question:** is an installed third-party plugin incompatible with the DSH version I am running, what evidence proves it, and is an upstream request justified?
 
-Everything is read-only with respect to the inspected plugins: the engine reads
-manifests, resolves installed versions, scans entry module text statically, and
-reads live Plugin Manager / Loader facts. It never executes third-party plugin
-code and never installs, upgrades, enables or disables a third-party plugin.
+## Why dsh-junpeng-jia
 
----
+- **Read-only inspection** — reads manifests, resolves installed versions, scans entry text statically, and observes Plugin Manager / Loader facts. It never imports or runs third-party plugin code and never installs, upgrades, enables, or disables another plugin.
+- **Schema 3 issue categories** — each confirmed problem is classified as `admission-incompatible`, `runtime-failure`, `packaging-defect`, or `api-defect` with its own evidence rules. A single observed runtime failure or a deterministic static defect no longer has to wait for the other side.
+- **Separate draft and auto gates** — `eligible` means a manually reviewed issue draft can be prepared; `autoEligible` is narrower and covers only DSH policy-confirmed admission refusals and observed runtime failures. Static-only categories are draft-only.
+- **Explainable root causes** — findings aggregate into stable cause keys with expected vs actual values, per-side evidence, coverage notes, and a reproducible diagnostic summary.
+- **Preview-first filing** — drafts never touch the network. Automatic filing requires explicit settings, a stored token, a fresh preview, a short-lived one-time confirmation token, dedupe/quota checks, and a healthy persistent store.
+- **Native DSH UI** — a compatibility badge and full evidence section on plugin detail pages, plus a searchable Compatibility tab with filters, sorting, batch checking, settings, token management, and draft history.
+- **Zero runtime dependencies** — pure ESM Host code and one zero-build Client file; semver is vendored for admission parity with DSH.
 
-## What's new in 0.3.0
-
-- **Upgraded to DSH 0.3.0-rc.4** (`engines.dsh: ^0.3.0-rc.4`, Node
-  `^24.22.3 || >=26.13.1`), aligned with the 0.3 Host APIs: Config editor for
-  settings, credentials service, stable Remote-method marker, `profileContext`,
-  DSH installation resolution, and the current client slots.
-- **Category-based issue eligibility (schema 3).** The old universal
-  "both sides fail + same root cause" gate is replaced by per-category
-  evidence: `admission-incompatible`, `runtime-failure`, `packaging-defect`,
-  `api-defect`. Any confirmed category earns a manual draft; only a
-  policy-confirmed admission refusal or an observed runtime failure is
-  auto-eligible (`autoEligible`). Static-only categories stay draft-only.
-  Factor A/B remain diagnostic axes and `corroborated` is not an eligibility
-  gate (for admission it is explicitly same-source, not independent proof).
-- **DSH admission parity**: `engines.dsh` precedence, `workspace:` peer
-  shorthands, malformed manifests, exact-version exemptions, prerelease
-  participation, `dsh.bundle.patch` arrays and `dsh.bundle.platforms`, checked
-  with a vendored copy of the semver implementation DSH itself resolves.
-- **Root-cause aggregation** (`Report.causes[]`) with stable cause keys and
-  evidence per side; duplicate findings for one cause are shown and hashed once.
-  `Report.issueCategories[]`, `issueCategory` and `autoEligible` drive
-  eligibility: confirmed category + repo + no runtime override + not exempted.
-  Every blocking reason is listed in `Report.blockers[]`.
-- **Signature v2 + legacy v1**: `v2:<sha256>` over canonical root-cause keys and
-  the runtime line (`0.3.x` → `0.3.0`); old v1 records keep blocking duplicates.
-- **Real re-checking**: `recheck(name)` bypasses the Host report cache. Reports
-  are cached by a full identity (name, version, runtime, config, composition
-  revision) and invalidated on changes.
-- **Drafts are not submissions**: generating or re-opening a draft never writes
-  a dedupe signature and never consumes the daily quota. Only `filed` and
-  `uncertain` submissions occupy the window/quota.
-- **Preview first**: `nudge(name, 'auto')` never posts directly. It returns
-  `preview_required`, or the UI calls `previewNudge` and later `confirmNudge`
-  with a short-lived, one-time confirmation token. The agent tool never submits
-  an issue at all.
-- **New UI**: searchable/sortable Compatibility tab with summary filters, batch
-  checking with progress, per-bundle repository override, a settings panel with
-  token management, copyable drafts and preview/confirm for auto submissions.
-
-The full wire contract is in [`docs/API-CONTRACT.md`](docs/API-CONTRACT.md);
-design notes are in [`docs/BLUEPRINT.md`](docs/BLUEPRINT.md). The `docs/` files
-are primarily in Chinese.
-
-## Requirements and compatibility
-
-| Item | Requirement |
-| --- | --- |
-| DeepSeek Harness | `engines.dsh: ^0.3.0-rc.4` (loaded and exercised live on DSH Desktop `0.3.0-rc.4` — see the verification status below) |
-| Node.js | `^24.22.3 \|\| >=26.13.1` (same range as DSH 0.3) |
-| Package peers (informational) | `@deepseek-ai/cordis ~4.2.0`, `@deepseek-ai/schemastery ~3.20.0`, `@deepseek-ai/dsh-typert-protocol >=0.3.0-rc.4 <0.4.0-0` |
-| Dependencies | None at install time. The Host vendors node-semver (`7.8.6`, ISC) under `lib/host/vendor/semver`; the Client is one zero-build file |
-
-The plugin's own admission follows DSH's rule: because it declares
-`engines.dsh`, that range alone decides whether DSH loads it; its
-`peerDependencies` are not admission inputs. Older 0.2.x DSH cannot load this
-release, and this 0.3.0 plugin release cannot load on DSH 0.3.x before
-`0.3.0-rc.4`.
-
-> **Verification status.** Static checks and the offline Node suite pass (see
-> [`docs/VERIFY.md`](docs/VERIFY.md) §0). The bundle was then loaded and
-> recomposed in the running DSH Desktop `0.3.0-rc.4` instance. Live checks
-> covered the three Client slots and rendered Compatibility tab, detail badge
-> and section, settings save/validation with `configEditor.edit`, write-only
-> credential set/clear, Agent-tool `status`/`check`/`draft`, draft generation
-> for real red/eligible bundles, and the auto-submit preview blockers. No real
-> GitHub token was used and no issue was submitted; `fileIssue` / confirmed
-> auto-filing remain covered by injected-fetch tests only. The default settings
-> keep automatic filing off and allow draft generation for eligible reds.
-
-## Installation
-
-The repository root is the package root.
+## Quick start
 
 **From a DSH session (`plugin_manager` tool):**
+
+```json
+plugin_manager install_bundle {"target": "dsh-junpeng-jia"}
+```
+
+**From a shell with `dsh` on `PATH`:**
+
+```sh
+dsh plugin --profile desktop add dsh-junpeng-jia
+```
+
+The repository is also directly installable from Git or a local checkout:
 
 ```json
 plugin_manager install_bundle {"target": "https://github.com/zukunftsholz/dsh-junpeng-jia"}
 ```
 
-For a local checkout, pass the **absolute** path of the directory containing
-`package.json`:
+After installing, open **Plugins** in DSH: the **Compatibility** tab lists every third-party bundle, and each third-party plugin's detail page gets a compatibility badge and evidence section.
+
+## Issue categories and filing rules
+
+| Category | What confirms it | Manual draft | Auto filing |
+| --- | --- | --- | --- |
+| `admission-incompatible` | Declared `engines.dsh`/DSH peer requirements exclude the running runtime, or DSH reports `incompatible-version` | yes | only when DSH itself refused (policy-confirmed) |
+| `runtime-failure` | A current Loader row failed, or Plugin Manager reported a non-platform runtime error | yes | yes |
+| `packaging-defect` | Invalid bundle patch/platform, client contract, or client export | yes | only when DSH confirms it (policy-confirmed) |
+| `api-defect` | A required static `inject` service or declared client external module is missing | yes | no (draft-only) |
+
+An issue draft also requires a known GitHub repository, no active runtime override, and no version exemption. `report.eligible`, `report.autoEligible`, `report.issueCategories`, and `report.blockers` are computed once by the Host and drive the UI, Agent tool, and update-request flow.
+
+## What's new in 0.3.0
+
+- **Schema 3 category-based eligibility** replacing the universal "both sides fail + same root cause" gate; `issueCategories`, `issueCategory`, and `autoEligible` added, old schema-2 report caches discarded.
+- **Aligned with DSH 0.3.0-rc.4** — `engines.dsh: ^0.3.0-rc.4`, Node `^24.22.3 || >=26.13.1`, current Config editor, credentials service, profile context, Remote marker, and plugin-manager UI slots.
+- **Richer issue templates** for compatibility, runtime activation, packaging, and static API categories, with DSH version, runtime/platform facts, root causes, evidence, reproduction steps, and redaction.
+- **Reworked Client workbench** — Compatibility tab with summary filters, search, sorting, batch checking with progress/stop, settings panel, token field, and preview/confirm flow.
+- **Hardened evidence model** — disabled-bundle refusal evidence, observed Loader rows only, no heuristic corroboration, URL-length-safe draft links, and fail-closed path/credential scrubbing.
+
+## Requirements and compatibility
+
+| Item | Requirement |
+| --- | --- |
+| DeepSeek Harness | `engines.dsh: ^0.3.0-rc.4` (validated on DSH Desktop `0.3.0-rc.4`) |
+| Node.js | `^24.22.3 \|\| >=26.13.1` (same range as DSH 0.3) |
+| Package peers (informational) | `@deepseek-ai/cordis ~4.2.0`, `@deepseek-ai/schemastery ~3.20.0`, `@deepseek-ai/dsh-typert-protocol >=0.3.0-rc.4 <0.4.0-0` |
+| Runtime dependencies | none; vendored node-semver `7.8.6` (ISC) under `lib/host/vendor/semver` |
+| License | MIT |
+
+Because the plugin declares `engines.dsh`, that range alone decides DSH admission; its `peerDependencies` are informational for this host. The 0.3.0 release requires DSH `0.3.0-rc.4` or a later `0.3.x` prerelease/stable.
+
+**Verification:** 33 static gates and 1238 offline Node tests pass on Node v24.22.1. The bundle was loaded and exercised in a live DSH Desktop `0.3.0-rc.4` instance, including Client slots, UI panels, settings persistence, token write-only handling, Agent tool status/check/draft, and schema-3 report/draft flows. See [`docs/VERIFY.md`](docs/VERIFY.md) for the record.
+
+## Installation
+
+The repository root is the package root.
+
+### npm (recommended)
+
+```sh
+dsh plugin --profile desktop add dsh-junpeng-jia
+```
+
+or from a DSH session:
+
+```json
+plugin_manager install_bundle {"target": "dsh-junpeng-jia"}
+```
+
+### GitHub or local checkout
+
+Install the Git URL directly:
+
+```json
+plugin_manager install_bundle {"target": "https://github.com/zukunftsholz/dsh-junpeng-jia"}
+```
+
+Or pass the **absolute** path of a local checkout containing `package.json`:
 
 ```json
 plugin_manager install_bundle {"target": "C:\\absolute\\path\\to\\dsh-junpeng-jia"}
 ```
 
-**Local linking / development.** Installing a local directory links the profile
-to this checkout (`pnpm link:` style). Code edits are picked up after the bundle
-is recomposed — no reinstall is needed, and the profile's own `package.json` /
-`cordis.patch.yml` must not be edited by hand.
+**Local linking / development.** Installing a local directory links the profile to this checkout (`pnpm link:` style). Code edits are picked up after the bundle is recomposed — no reinstall is needed, and the profile's own `package.json` / `cordis.patch.yml` must not be edited by hand.
 
-**Reloading after a change.** Re-enable the bundle through `plugin_manager` so
-the composition is rebuilt, e.g. `set_bundle` with `target: "dsh-junpeng-jia"` and
-`enabled: false`, then the same call with `enabled: true` (or use the tool's
-recompose action where available). Then refresh the Plugins page. Check the
-returned `application` value; `restart-required` means Desktop must be restarted.
-
-**From a shell**, with `dsh` on `PATH`:
-
-```text
-dsh plugin --profile <profile> add https://github.com/zukunftsholz/dsh-junpeng-jia
-```
+**Reloading after a change.** Re-enable the bundle through `plugin_manager` so the composition is rebuilt, e.g. `set_plugin` with `target: "include:junpengjia"` and `enabled: true` (using the exact entry id from `list_plugins`). Then refresh the Plugins page. Check the returned `application` value; `restart-required` means Desktop must be restarted.
 
 After installing, the bundle adds:
 
 - a compatibility **badge** on every third-party plugin's detail page,
-- a compatibility **section** with the dual-factor explanation, root causes,
-  coverage, findings, and update-request actions,
-- a **Compatibility** tab listing all third-party bundles with search, filters,
-  sorting, batch checking, settings and recent nudge history.
+- a compatibility **section** with category verdict, root causes, coverage, findings, and draft/update-request actions,
+- a **Compatibility** tab listing all third-party bundles with search, filters, sorting, batch checking, settings, and recent draft history.
 
-To remove it, disable or uninstall the `junpengjia` bundle/row the same way as
-any other bundle, then optionally delete `<profile>/.junpeng-jia/` (this
-plugin's own state only).
+To remove it, disable or uninstall the `junpengjia` bundle/row the same way as any other bundle, then optionally delete `<profile>/.junpeng-jia/` (this plugin's own state only).
 
 ## What it checks
 

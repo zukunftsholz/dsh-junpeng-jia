@@ -22,7 +22,7 @@
 | DSH 安装包 | `...\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh` |
 | DSH 准入使用的 semver | `...\resources\app.asar\dsh\node_modules\semver` **7.8.6**（不是 Electron 顶层 `app.asar\node_modules\semver` 7.8.5） |
 | Cordis / Schemastery / Typert protocol | 4.2.0 / 3.20.0 / 0.3.0-rc.4 |
-| 插件自身 | `dsh-junpeng-jia@0.3.0`，`private:true`，`type:module`，零依赖安装 |
+| 插件自身 | `dsh-junpeng-jia@0.3.0`，npm 可发布（非 private），`type:module`，零依赖安装 |
 | `engines` | `dsh: "^0.3.0-rc.4"`，`node: "^24.22.3 || >=26.13.1"` |
 | peers（仅文档/解析，不参与准入） | cordis `~4.2.0`，schemastery `~3.20.0`，dsh-typert-protocol `>=0.3.0-rc.4 <0.4.0-0` |
 | 本机测试 Node | v24.22.1（低于 `engines.node` 要求；仅用于纯 JS 测试，未发现语法/运行时问题） |

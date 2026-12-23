@@ -581,7 +581,10 @@ test('package.json: engines.dsh is exactly ^0.3.0-rc.4', () => {
 
 test('package.json: the package stays a zero-build ESM Host bundle wired to lib/index.js', () => {
   assert.equal(pkg.type, 'module')
-  assert.equal(pkg.private, true)
+  assert.notEqual(pkg.private, true)
+  assert.equal(typeof pkg.description, 'string')
+  assert.ok(pkg.keywords.includes('deepseek-harness') && pkg.keywords.includes('dsh-plugin'))
+  assert.ok(pkg.files.includes('README.zh.md'), 'Chinese README ships with the npm package')
   assert.equal(pkg.main, 'lib/index.js')
   assert.equal(pkg.exports['.'], './lib/index.js')
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')

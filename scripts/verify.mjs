@@ -196,9 +196,11 @@ await check('package.peers', () => {
   return Object.entries(expected).map(([k, v]) => `${k}@${v}`).join(', ')
 })
 
-await check('package.private', () => {
-  if (pkg.private !== true) fail('package.private must be true (an installable bundle is never published to npm)')
-  return 'true'
+await check('package.publishable', () => {
+  if (pkg.private === true) fail('package.private must not be true (the installable bundle is published to npm)')
+  if (typeof pkg.author !== 'string' || !pkg.author.trim()) fail('package.author is required for npm metadata')
+  if (!Array.isArray(pkg.keywords) || pkg.keywords.length < 8) fail('package.keywords must describe the npm/GitHub discovery surface')
+  return `author=${pkg.author}, keywords=${pkg.keywords.length}`
 })
 
 // ---------------------------------------------------------------------------
